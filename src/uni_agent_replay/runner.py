@@ -1,0 +1,243 @@
+"""Drive real uni-agent tasks with the model endpoint pointed at a boundary.
+
+This is the only uni-agent-aware module of the plugin (besides ``smoke``): it
+resolves task configs through the public ``TaskConfigResolver``/``get_task``
+APIs, injects the per-run boundary URL through ``runtime_model`` exactly the
+way ``examples/inference/parallel_infer_api.py`` does, and records outcomes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import subprocess
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from uni_agent.logging import sample_logging
+from uni_agent.tasks import TaskConfigResolver, get_task
+
+from .models import RunMeta, RunOutcome, now_iso
+from .server import RecordBoundary, ReplayBoundary
+from .store import Recording, RecordingWriter
+
+logger = logging.getLogger(__name__)
+
+#: Placeholder sent by agents to the boundary; the real upstream token lives
+#: only in the record process memory and is injected when forwarding upstream.
+API_KEY_PLACEHOLDER = "replay-boundary"
+
+
+@dataclass
+class RunSpec:
+    """One episode to run: a model-free task config plus run identity."""
+
+    run_id: str
+    task_config: dict[str, Any]
+    model_name: str | None = None
+    timeout_s: float | None = None
+
+
+def resolve_agent_name(task_config: Mapping[str, Any]) -> str | None:
+    agent = task_config.get("agent")
+    if isinstance(agent, Mapping):
+        name = agent.get("name")
+        if isinstance(name, str):
+            return name
+    return None
+
+
+def uni_agent_commit() -> str | None:
+    """Best-effort commit of the uni-agent checkout that is importable."""
+    try:
+        import uni_agent
+
+        repo = Path(uni_agent.__file__).resolve().parents[1]
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        logger.debug("could not resolve the uni-agent commit", exc_info=True)
+    return None
+
+
+async def run_spec(spec: RunSpec, *, base_url: str, log_root: Path | None) -> RunOutcome:
+    """Resolve and run one task against ``base_url``; never raises."""
+    runtime_model: dict[str, Any] = {"base_url": base_url, "api_key": API_KEY_PLACEHOLDER}
+    if spec.model_name:
+        runtime_model["model_name"] = spec.model_name
+
+    log_path: str | None = None
+    if log_root is not None:
+        run_dir = Path(log_root) / spec.run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log_path = str(run_dir / "task.log")
+
+    started = time.time()
+    result = None
+    error: str | None = None
+    try:
+        async with sample_logging(spec.run_id, log_path):
+            resolved = TaskConfigResolver().resolve(spec.task_config, runtime_model=runtime_model)
+            task = get_task(resolved)
+            if spec.timeout_s is None:
+                result = await task.run()
+            else:
+                result = await asyncio.wait_for(task.run(), timeout=spec.timeout_s)
+    except asyncio.TimeoutError:
+        error = f"run exceeded the timeout of {spec.timeout_s}s"
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        logger.exception("run %s failed", spec.run_id)
+    ended = time.time()
+    return RunOutcome(
+        run_id=spec.run_id,
+        reward=result.reward if result is not None else None,
+        accuracy=result.accuracy if result is not None else None,
+        finished=result.finished if result is not None else None,
+        extra_info=_json_safe(result.extra_info) if result is not None else {},
+        error=error,
+        started_at=started,
+        ended_at=ended,
+        wall_s=ended - started,
+        log_path=log_path,
+        complete=error is None,
+    )
+
+
+def _json_safe(value: Any) -> dict[str, Any]:
+    return json.loads(json.dumps(value, default=str))
+
+
+async def _gather(specs: list[RunSpec], worker) -> list[RunOutcome]:
+    return list(await asyncio.gather(*(worker(spec) for spec in specs)))
+
+
+async def record_runs(
+    specs: Iterable[RunSpec],
+    *,
+    writer: RecordingWriter,
+    upstream_base: str,
+    auth_token: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    log_root: Path | None = None,
+    concurrency: int = 1,
+    upstream_timeout: float = 600.0,
+    run_notes: Mapping[str, Any] | None = None,
+) -> list[RunOutcome]:
+    """Run specs against a real upstream, recording every model exchange."""
+    boundary = RecordBoundary(writer, upstream_base, auth_token=auth_token, upstream_timeout=upstream_timeout)
+    base = await boundary.start(host, port)
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+    notes = dict(run_notes or {})
+
+    async def _run_one(spec: RunSpec) -> RunOutcome:
+        async with semaphore:
+            writer.begin_run(
+                RunMeta(
+                    run_id=spec.run_id,
+                    created_at=now_iso(),
+                    task_config=spec.task_config,
+                    model_name=spec.model_name,
+                    agent_name=resolve_agent_name(spec.task_config),
+                    notes=notes,
+                )
+            )
+            outcome = await run_spec(spec, base_url=f"{base}/rec/{spec.run_id}/v1", log_root=log_root)
+            stats = boundary.stats().get(spec.run_id, {})
+            outcome.exchange_count = stats.get("exchanges", 0)
+            outcome.boundary_stats = dict(stats)
+            writer.run(spec.run_id).write_outcome(outcome)
+            return outcome
+
+    try:
+        return await _gather(list(specs), _run_one)
+    finally:
+        await boundary.stop()
+
+
+async def replay_runs(
+    recording: Recording,
+    *,
+    run_ids: Iterable[str] | None = None,
+    replicas: int = 1,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    log_root: Path | None = None,
+    concurrency: int = 1,
+    timeout_s: float | None = None,
+) -> tuple[list[RunOutcome], dict[str, str]]:
+    """Replay recorded runs with the model replaced by the recording.
+
+    Each replay run (including every replica) gets its own URL prefix and its
+    own match state over an immutable recording. Returns the outcomes plus the
+    replay-run-id -> recorded-run-id mapping used.
+    """
+    selected = list(run_ids) if run_ids is not None else recording.run_ids()
+    replicas = max(1, replicas)
+    run_map: dict[str, str] = {}
+    specs: list[RunSpec] = []
+    for recorded_id in selected:
+        meta = recording.run_meta(recorded_id)
+        for k in range(replicas):
+            replay_id = recorded_id if replicas == 1 else f"{recorded_id}-r{k + 1}"
+            run_map[replay_id] = recorded_id
+            specs.append(
+                RunSpec(
+                    run_id=replay_id,
+                    task_config=meta.task_config,
+                    model_name=meta.model_name,
+                    timeout_s=timeout_s,
+                )
+            )
+    if not specs:
+        raise ValueError("no runs selected for replay")
+
+    boundary = ReplayBoundary(recording, run_map=run_map)
+    base = await boundary.start(host, port)
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _run_one(spec: RunSpec) -> RunOutcome:
+        async with semaphore:
+            url = f"{base}/rep/{recording.recording_id}/{spec.run_id}/v1"
+            outcome = await run_spec(spec, base_url=url, log_root=log_root)
+            stats = boundary.stats().get(spec.run_id, {})
+            outcome.exchange_count = stats.get("matched", 0)
+            outcome.boundary_stats = dict(stats)
+            return outcome
+
+    try:
+        outcomes = await _gather(specs, _run_one)
+        return outcomes, run_map
+    finally:
+        await boundary.stop()
+
+
+def compare_outcomes(recorded: RunOutcome | None, replayed: RunOutcome) -> list[str]:
+    """Human-readable differences that make a replay run count as failed."""
+    diffs: list[str] = []
+    if recorded is None:
+        diffs.append("no recorded outcome for this run")
+    else:
+        for field_name in ("reward", "accuracy", "finished"):
+            expected, actual = getattr(recorded, field_name), getattr(replayed, field_name)
+            if expected != actual:
+                diffs.append(f"{field_name}: recorded={expected!r} replayed={actual!r}")
+    if replayed.error:
+        diffs.append(f"error: {replayed.error}")
+    stats = replayed.boundary_stats or {}
+    if stats.get("remaining"):
+        diffs.append(f"{stats['remaining']} recorded exchange(s) never consumed")
+    if stats.get("misses"):
+        diffs.append(f"{stats['misses']} replay miss(es)")
+    return diffs

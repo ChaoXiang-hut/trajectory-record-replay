@@ -1,0 +1,300 @@
+"""The model boundary server: records or replays agent model traffic.
+
+Record mode is a transparent reverse proxy in front of a real model endpoint:
+request and response bodies are teed to disk while responses stream through to
+the agent unchanged. Replay mode has no upstream at all; it answers from the
+recording and fails closed on anything it cannot match.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import time
+from typing import Any, Mapping
+
+import aiohttp
+from aiohttp import web
+
+from .canonical import sha256_bytes
+from .httpapp import AppServer
+from .matcher import ReplayMiss, ReplayRunState
+from .models import ChunkRecord, ExchangeRecord
+from .protocols import summarize_request
+from .store import Recording, RecordingWriter
+
+logger = logging.getLogger(__name__)
+
+#: Long transcripts make large bodies; refuse the 1 MiB aiohttp default.
+_MAX_BODY_BYTES = 512 * 1024 * 1024
+_RESPONSE_HEADER_ALLOWLIST = ("content-type", "content-encoding")
+
+
+def _error(status: int, message: str, *, kind: str = "error") -> web.Response:
+    return web.json_response({"error": {"type": kind, "message": message}}, status=status)
+
+
+def _full_path(request: web.Request, tail: str) -> str:
+    path = "/" + tail
+    if request.query_string:
+        path += "?" + request.query_string
+    return path
+
+
+class RecordBoundary:
+    """Reverse proxy in front of a real model endpoint that tees exchanges.
+
+    The agent's ``base_url`` points at ``/rec/<run_id>/v1`` on this server;
+    requests are forwarded to ``upstream_base`` (auth injected from process
+    memory, never read from disk) while response bodies stream to the agent
+    and to the recording at the same time.
+    """
+
+    def __init__(
+        self,
+        writer: RecordingWriter,
+        upstream_base: str,
+        *,
+        auth_token: str | None = None,
+        upstream_timeout: float = 600.0,
+    ) -> None:
+        self._writer = writer
+        self._upstream_base = upstream_base.rstrip("/")
+        self._auth_token = auth_token
+        self._session: aiohttp.ClientSession | None = None
+        self._timeout = aiohttp.ClientTimeout(total=upstream_timeout)
+        self._stats: dict[str, dict[str, int]] = {}
+        self._server = AppServer(web.Application(client_max_size=_MAX_BODY_BYTES))
+        self._server.app.router.add_get("/healthz", self._health)
+        self._server.app.router.add_get("/stats", self._stats_handler)
+        self._server.app.router.add_route("*", "/rec/{run_id}/v1/{tail:.*}", self._handle)
+        self._server.app.on_shutdown.append(self._on_shutdown)
+
+    async def start(self, host: str = "127.0.0.1", port: int = 0) -> str:
+        return await self._server.start(host, port)
+
+    async def stop(self) -> None:
+        await self._server.stop()
+
+    def stats(self) -> dict[str, dict[str, int]]:
+        return {run_id: dict(s) for run_id, s in self._stats.items()}
+
+    async def _on_shutdown(self, _app: web.Application) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    async def _health(self, _request: web.Request) -> web.Response:
+        return web.json_response({"mode": "record", "ready": True})
+
+    async def _stats_handler(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.stats())
+
+    async def _client(self) -> aiohttp.ClientSession:
+        # auto_decompress=False keeps the upstream bytes (and Content-Encoding)
+        # exactly as received, so replay can serve them unchanged.
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=self._timeout, auto_decompress=False)
+        return self._session
+
+    def _note(self, run_id: str, complete: bool) -> None:
+        entry = self._stats.setdefault(run_id, {"exchanges": 0, "incomplete": 0})
+        entry["exchanges"] += 1
+        if not complete:
+            entry["incomplete"] += 1
+
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
+        run_id = request.match_info["run_id"]
+        path = _full_path(request, request.match_info.get("tail") or "")
+        try:
+            run_writer = self._writer.run(run_id)
+        except KeyError:
+            return _error(404, f"unknown run {run_id!r}", kind="unknown_run")
+
+        body = await request.read()
+        started = time.time()
+        index = await run_writer.next_index()
+        content_type = request.headers.get("Content-Type")
+        summary = summarize_request(request.method, path, body, content_type)
+        record = ExchangeRecord(
+            index=index,
+            method=request.method,
+            path=path,
+            summary_kind=summary.kind,
+            summary=summary.digest,
+            request_bytes=len(body),
+            request_sha256=sha256_bytes(body),
+            request_content_type=content_type,
+            response_status=0,
+            response_bytes=0,
+            response_sha256="",
+            response_content_type=None,
+            response_content_encoding=None,
+            started_at=started,
+            request_done_at=time.time(),
+            upstream_started_at=None,
+            upstream_done_at=None,
+            complete=False,
+        )
+
+        client = await self._client()
+        headers: dict[str, str] = {}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if self._auth_token:
+            headers["Authorization"] = f"Bearer {self._auth_token}"
+        elif authorization := request.headers.get("Authorization"):
+            headers["Authorization"] = authorization
+
+        part_path = run_writer.response_part_path(index)
+        response: web.StreamResponse | None = None
+        chunks: list[ChunkRecord] = []
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            async with client.request(request.method, self._upstream_base + path, data=body, headers=headers) as upstream:
+                record.upstream_started_at = time.time()
+                record.response_status = upstream.status
+                record.response_content_type = upstream.headers.get("Content-Type")
+                record.response_content_encoding = upstream.headers.get("Content-Encoding")
+                out_headers = {
+                    k: v for k, v in upstream.headers.items() if k.lower() in _RESPONSE_HEADER_ALLOWLIST
+                }
+                response = web.StreamResponse(status=upstream.status, headers=out_headers)
+                await response.prepare(request)
+                with open(part_path, "wb") as part:
+                    async for chunk in upstream.content.iter_any():
+                        part.write(chunk)
+                        hasher.update(chunk)
+                        chunks.append(ChunkRecord(offset=total, length=len(chunk), mono_ns=time.monotonic_ns()))
+                        total += len(chunk)
+                        await response.write(chunk)
+                await response.write_eof()
+                record.upstream_done_at = time.time()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            record.error = f"upstream {type(exc).__name__}: {exc}"
+            run_writer.discard_response(index)
+            await run_writer.commit_exchange(record, body, chunks)
+            self._note(run_id, False)
+            if response is None:
+                return _error(502, record.error, kind="upstream_error")
+            raise  # mid-stream: dropping the connection shows the truncation
+        except ConnectionError as exc:
+            record.error = f"client {type(exc).__name__}: {exc}"
+            run_writer.discard_response(index)
+            await run_writer.commit_exchange(record, body, chunks)
+            self._note(run_id, False)
+            raise
+
+        record.response_bytes = total
+        record.response_sha256 = hasher.hexdigest()
+        record.chunk_count = len(chunks)
+        record.complete = True
+        run_writer.promote_response(index)
+        await run_writer.commit_exchange(record, body, chunks)
+        self._note(run_id, True)
+        return response
+
+
+class ReplayBoundary:
+    """Serves recorded responses; fails closed on anything unmatched.
+
+    The agent's ``base_url`` points at ``/rep/<recording_id>/<run_id>/v1``.
+    ``run_map`` maps each replay run id to the recorded run it replays, which
+    also gives every replica its own match state.
+    """
+
+    def __init__(self, recording: Recording, *, run_map: Mapping[str, str]):
+        self._recording = recording
+        self._run_map = dict(run_map)
+        self._recording_run_ids = set(recording.run_ids())
+        self._states: dict[str, ReplayRunState] = {}
+        self._totals = {
+            replay_id: len(recording.exchanges(recorded_id))
+            for replay_id, recorded_id in self._run_map.items()
+        }
+        self._miss_counts: dict[str, int] = {}
+        self._miss_examples: dict[str, list[dict[str, Any]]] = {}
+        self._server = AppServer(web.Application(client_max_size=_MAX_BODY_BYTES))
+        self._server.app.router.add_get("/healthz", self._health)
+        self._server.app.router.add_get("/stats", self._stats_handler)
+        self._server.app.router.add_route(
+            "*", "/rep/{recording_id}/{run_id}/v1/{tail:.*}", self._handle
+        )
+
+    async def start(self, host: str = "127.0.0.1", port: int = 0) -> str:
+        return await self._server.start(host, port)
+
+    async def stop(self) -> None:
+        await self._server.stop()
+
+    def stats(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for replay_id in self._run_map:
+            state = self._states.get(replay_id)
+            total = self._totals[replay_id]
+            matched = state.consumed_count if state is not None else 0
+            out[replay_id] = {
+                "total": total,
+                "matched": matched,
+                "remaining": total - matched,
+                "misses": self._miss_counts.get(replay_id, 0),
+                "miss_examples": list(self._miss_examples.get(replay_id, [])),
+            }
+        return out
+
+    async def _health(self, _request: web.Request) -> web.Response:
+        return web.json_response({"mode": "replay", "ready": True, "recording": self._recording.recording_id})
+
+    async def _stats_handler(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.stats())
+
+    def _run_state(self, run_id: str) -> ReplayRunState | None:
+        # No awaits inside: single-loop execution makes this atomic.
+        state = self._states.get(run_id)
+        if state is not None:
+            return state
+        recorded_id = self._run_map.get(run_id)
+        if recorded_id is None or recorded_id not in self._recording_run_ids:
+            return None
+        state = ReplayRunState(run_id, [e.record for e in self._recording.exchanges(recorded_id)])
+        self._states[run_id] = state
+        return state
+
+    def _record_miss(self, run_id: str, path: str, summary, message: str) -> None:
+        self._miss_counts[run_id] = self._miss_counts.get(run_id, 0) + 1
+        examples = self._miss_examples.setdefault(run_id, [])
+        if len(examples) < 20:
+            examples.append({"path": path, "kind": summary.kind, "digest": summary.digest[:16], "message": message})
+
+    async def _handle(self, request: web.Request) -> web.Response:
+        recording_id = request.match_info["recording_id"]
+        run_id = request.match_info["run_id"]
+        path = _full_path(request, request.match_info.get("tail") or "")
+        if recording_id != self._recording.recording_id:
+            return _error(404, f"unknown recording {recording_id!r}", kind="unknown_recording")
+        state = self._run_state(run_id)
+        if state is None:
+            return _error(404, f"unknown run {run_id!r} in recording {recording_id!r}", kind="unknown_run")
+
+        body = await request.read()
+        summary = summarize_request(request.method, path, body, request.headers.get("Content-Type"))
+        try:
+            record = state.match(summary)
+        except ReplayMiss as exc:
+            self._record_miss(run_id, path, summary, str(exc))
+            return _error(409, f"replay miss: {exc}", kind="replay_miss")
+
+        blob = await asyncio.to_thread(self._recording.read_response, self._run_map[run_id], record.index)
+        if len(blob) != record.response_bytes or sha256_bytes(blob) != record.response_sha256:
+            return _error(
+                500,
+                f"response blob of exchange {record.index} failed the integrity check",
+                kind="corrupt_recording",
+            )
+        headers: dict[str, str] = {}
+        if record.response_content_type:
+            headers["Content-Type"] = record.response_content_type
+        if record.response_content_encoding:
+            headers["Content-Encoding"] = record.response_content_encoding
+        return web.Response(status=record.response_status, headers=headers, body=blob)

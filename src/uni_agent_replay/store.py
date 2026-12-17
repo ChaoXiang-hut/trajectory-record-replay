@@ -1,0 +1,324 @@
+"""On-disk recording layout, atomic writes, and verified loading.
+
+Layout::
+
+    recordings/<recording_id>/
+        manifest.json
+        runs/<run_id>/
+            run.json                  # model-free task context
+            exchanges.jsonl            # one ExchangeRecord per model request
+            blobs/req-000001.bin       # raw request body
+            blobs/resp-000001.bin      # raw response body (streamed tee)
+            blobs/resp-000001.chunks.json  # read-block offsets/lengths/mono times
+            outcome.json               # TaskResult + timings + boundary stats
+
+``manifest.json`` exists only after a successful finalize, and its
+``complete`` flag reflects exchange completeness, so a crashed or truncated
+recording simply fails to load.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .canonical import sha256_bytes
+from .models import (
+    SCHEMA_VERSION,
+    ChunkRecord,
+    ExchangeRecord,
+    Manifest,
+    RunMeta,
+    RunOutcome,
+    RunSummary,
+    validate_run_id,
+)
+
+logger = logging.getLogger(__name__)
+
+_RUN_FILE = "run.json"
+_EXCHANGES_FILE = "exchanges.jsonl"
+_OUTCOME_FILE = "outcome.json"
+_MANIFEST_FILE = "manifest.json"
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _atomic_write_json(path: Path, value: Any) -> None:
+    text = json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n"
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"missing recording file: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"corrupt JSON in {path}: {exc}") from exc
+
+
+class RunWriter:
+    """Appends one run's exchanges; owns the per-run arrival index."""
+
+    def __init__(self, run_dir: Path, meta: RunMeta):
+        validate_run_id(meta.run_id)
+        self.run_dir = run_dir
+        self.blobs_dir = run_dir / "blobs"
+        run_dir.mkdir(parents=True, exist_ok=False)
+        self.blobs_dir.mkdir()
+        _atomic_write_json(run_dir / _RUN_FILE, meta.as_dict())
+        self._meta = meta
+        self._lock = asyncio.Lock()
+        self._next_index = 0
+        self._records: list[ExchangeRecord] = []
+
+    async def next_index(self) -> int:
+        async with self._lock:
+            index = self._next_index
+            self._next_index += 1
+            return index
+
+    def response_part_path(self, index: int) -> Path:
+        return self.blobs_dir / f"resp-{index:06d}.bin.part"
+
+    def promote_response(self, index: int) -> None:
+        """Move a fully received response into place (atomic publish)."""
+        os.replace(self.response_part_path(index), self.blobs_dir / f"resp-{index:06d}.bin")
+
+    def discard_response(self, index: int) -> None:
+        with contextlib.suppress(OSError):
+            self.response_part_path(index).unlink()
+
+    async def commit_exchange(
+        self,
+        record: ExchangeRecord,
+        request_body: bytes,
+        chunks: list[ChunkRecord] | None = None,
+    ) -> None:
+        """Persist request blob + chunk metadata, then append the index line.
+
+        The JSONL append comes last so a reader never sees an exchange whose
+        blobs are still missing. The per-run lock serializes writers, keeping
+        the append and the blob writes ordered for concurrent requests.
+        """
+        req_blob = self.blobs_dir / f"req-{record.index:06d}.bin"
+        chunks_blob = self.blobs_dir / f"resp-{record.index:06d}.chunks.json"
+        payload = [c.as_dict() for c in chunks] if chunks else None
+        line = json.dumps(record.as_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
+        async with self._lock:
+            await asyncio.to_thread(
+                _write_exchange_files, req_blob, chunks_blob, request_body, payload, line,
+                self.run_dir / _EXCHANGES_FILE,
+            )
+        self._records.append(record)
+
+    def write_outcome(self, outcome: RunOutcome) -> None:
+        _atomic_write_json(self.run_dir / _OUTCOME_FILE, outcome.as_dict())
+
+    def all_exchanges_complete(self) -> bool:
+        return all(r.complete for r in self._records)
+
+    def summary(self, outcome: RunOutcome | None) -> RunSummary:
+        return RunSummary(
+            run_id=self._meta.run_id,
+            complete=self.all_exchanges_complete(),
+            exchange_count=len(self._records),
+            request_bytes=sum(r.request_bytes for r in self._records),
+            response_bytes=sum(r.response_bytes for r in self._records),
+            reward=outcome.reward if outcome is not None else None,
+            finished=outcome.finished if outcome is not None else None,
+            error=outcome.error if outcome is not None else None,
+        )
+
+
+def _write_exchange_files(
+    req_blob: Path,
+    chunks_blob: Path,
+    request_body: bytes,
+    chunks_payload: list[dict] | None,
+    line: str,
+    exchanges_path: Path,
+) -> None:
+    _atomic_write_bytes(req_blob, request_body)
+    if chunks_payload:
+        _atomic_write_json(chunks_blob, chunks_payload)
+    with open(exchanges_path, "a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+class RecordingWriter:
+    """Creates one recording under ``<root>/<recording_id>/``."""
+
+    def __init__(self, root: Path, recording_id: str, manifest: Manifest):
+        validate_run_id(recording_id)
+        self.root = Path(root)
+        self.recording_id = recording_id
+        self.dir = self.root / recording_id
+        self._runs_dir = self.dir / "runs"
+        if (self.dir / _MANIFEST_FILE).exists():
+            raise FileExistsError(f"recording already finalized at {self.dir}")
+        self._runs_dir.mkdir(parents=True, exist_ok=False)
+        self._manifest = manifest
+        self._runs: dict[str, RunWriter] = {}
+
+    def begin_run(self, meta: RunMeta) -> RunWriter:
+        if meta.run_id in self._runs:
+            raise ValueError(f"run {meta.run_id!r} already started")
+        writer = RunWriter(self._runs_dir / meta.run_id, meta)
+        self._runs[meta.run_id] = writer
+        return writer
+
+    def run(self, run_id: str) -> RunWriter:
+        try:
+            return self._runs[run_id]
+        except KeyError:
+            raise KeyError(f"unknown run {run_id!r}") from None
+
+    def finalize(self, outcomes: dict[str, RunOutcome]) -> Path:
+        """Write the manifest; the recording is replayable only after this."""
+        self._manifest.runs = [self._runs[run_id].summary(outcomes.get(run_id)) for run_id in sorted(self._runs)]
+        self._manifest.complete = all(r.complete for r in self._manifest.runs)
+        path = self.dir / _MANIFEST_FILE
+        _atomic_write_json(path, self._manifest.as_dict())
+        return path
+
+
+@dataclass(frozen=True)
+class LoadedExchange:
+    record: ExchangeRecord
+    run_dir: Path
+
+    @property
+    def request_blob(self) -> Path:
+        return self.run_dir / "blobs" / f"req-{self.record.index:06d}.bin"
+
+    @property
+    def response_blob(self) -> Path:
+        return self.run_dir / "blobs" / f"resp-{self.record.index:06d}.bin"
+
+
+class Recording:
+    """A verified, read-only view of one finalized recording."""
+
+    def __init__(
+        self,
+        *,
+        root: Path,
+        manifest: Manifest,
+        exchanges: dict[str, list[LoadedExchange]],
+        metas: dict[str, RunMeta],
+        outcomes: dict[str, RunOutcome],
+    ):
+        self.root = root
+        self.manifest = manifest
+        self._exchanges = exchanges
+        self._metas = metas
+        self._outcomes = outcomes
+
+    @property
+    def recording_id(self) -> str:
+        return self.manifest.recording_id
+
+    def run_ids(self) -> list[str]:
+        return sorted(self._exchanges)
+
+    def run_meta(self, run_id: str) -> RunMeta:
+        try:
+            return self._metas[run_id]
+        except KeyError:
+            raise KeyError(f"unknown run {run_id!r} in recording {self.recording_id}") from None
+
+    def outcome(self, run_id: str) -> RunOutcome | None:
+        return self._outcomes.get(run_id)
+
+    def exchanges(self, run_id: str) -> list[LoadedExchange]:
+        try:
+            return self._exchanges[run_id]
+        except KeyError:
+            raise KeyError(f"unknown run {run_id!r} in recording {self.recording_id}") from None
+
+    def read_request(self, run_id: str, index: int) -> bytes:
+        return self.exchanges(run_id)[index].request_blob.read_bytes()
+
+    def read_response(self, run_id: str, index: int) -> bytes:
+        return self.exchanges(run_id)[index].response_blob.read_bytes()
+
+    @classmethod
+    def load(cls, root: Path, recording_id: str, *, verify: bool = True) -> "Recording":
+        base = Path(root) / recording_id
+        manifest = Manifest.from_dict(_read_json(base / _MANIFEST_FILE))
+        if manifest.schema_version != SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported recording schema {manifest.schema_version} (expected {SCHEMA_VERSION})"
+            )
+        if not manifest.complete:
+            raise ValueError(f"recording {recording_id!r} is not complete")
+
+        exchanges: dict[str, list[LoadedExchange]] = {}
+        metas: dict[str, RunMeta] = {}
+        outcomes: dict[str, RunOutcome] = {}
+        runs_dir = base / "runs"
+        for run_dir in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
+            run_id = run_dir.name
+            records: list[ExchangeRecord] = []
+            exchanges_path = run_dir / _EXCHANGES_FILE
+            if exchanges_path.exists():
+                for line_no, line in enumerate(exchanges_path.read_text(encoding="utf-8").splitlines(), 1):
+                    if not line.strip():
+                        continue
+                    try:
+                        records.append(ExchangeRecord.from_dict(json.loads(line)))
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError(f"{exchanges_path}:{line_no}: corrupt exchange record: {exc}") from exc
+            records.sort(key=lambda r: r.index)
+            if [r.index for r in records] != list(range(len(records))):
+                raise ValueError(f"run {run_id}: exchange indices are not contiguous")
+            loaded = [LoadedExchange(record=r, run_dir=run_dir) for r in records]
+            for exchange in loaded:
+                _verify_blobs(exchange, verify=verify)
+            exchanges[run_id] = loaded
+            metas[run_id] = RunMeta.from_dict(_read_json(run_dir / _RUN_FILE))
+            outcome_path = run_dir / _OUTCOME_FILE
+            if outcome_path.exists():
+                outcomes[run_id] = RunOutcome.from_dict(_read_json(outcome_path))
+        return cls(root=Path(root), manifest=manifest, exchanges=exchanges, metas=metas, outcomes=outcomes)
+
+
+def _verify_blobs(exchange: LoadedExchange, *, verify: bool) -> None:
+    record = exchange.record
+    for label, path, expected_bytes, expected_sha in (
+        ("request", exchange.request_blob, record.request_bytes, record.request_sha256),
+        ("response", exchange.response_blob, record.response_bytes, record.response_sha256),
+    ):
+        if not path.exists():
+            raise ValueError(f"run {record.index}: missing {label} blob {path}")
+        actual_bytes = path.stat().st_size
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"exchange {record.index}: {label} blob size {actual_bytes} != recorded {expected_bytes}"
+            )
+        if verify and expected_sha:
+            actual_sha = sha256_bytes(path.read_bytes())
+            if actual_sha != expected_sha:
+                raise ValueError(f"exchange {record.index}: {label} blob hash mismatch")

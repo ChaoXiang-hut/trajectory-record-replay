@@ -1,0 +1,34 @@
+{
+  "model_name": "smoke-model",
+  "timeout_s": 600,
+  "imports": ["uni_agent_replay.smoke"],
+  "runs": [
+    {
+      "run_id": "smoke-0001",
+      "task": {
+        "name": "replay_smoke",
+        "sandbox": {
+          "provider": "docker",
+          "image": "uni-demo:python312"
+        },
+        "agent": {
+          "name": "react",
+          "max_steps": 8,
+          "tools": [
+            { "name": "str_replace_editor" },
+            { "name": "submit" }
+          ]
+        },
+        "prompt": [
+          {
+            "role": "user",
+            "content": "Create the file hello.txt in the working directory with exactly the content 'replay-smoke-ok' (no trailing newline), view it to verify, then finish."
+          }
+        ],
+        "workdir": "/tmp/replay-smoke",
+        "file_name": "hello.txt",
+        "expected_content": "replay-smoke-ok"
+      }
+    }
+  ]
+}

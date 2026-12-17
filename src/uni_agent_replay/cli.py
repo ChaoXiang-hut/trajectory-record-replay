@@ -1,0 +1,255 @@
+"""Command-line interface: record, replay, and selfcheck."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .models import Manifest, validate_run_id
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="uni-agent-replay",
+        description="Record uni-agent model traffic and replay it without an LLM.",
+    )
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    record = sub.add_parser("record", help="run tasks against a real model and record the traffic")
+    record.add_argument("--job", type=Path, required=True, help="JSON job file (see examples/smoke-job.json)")
+    record.add_argument("--upstream", required=True, help="real model base URL, e.g. http://host:8000/v1")
+    record.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
+    record.add_argument("--recording-id", default=None)
+    record.add_argument("--log-root", type=Path, default=Path("runs/record-logs"))
+    record.add_argument("--host", default="127.0.0.1")
+    record.add_argument("--port", type=int, default=0)
+    record.add_argument("--concurrency", type=int, default=1)
+    record.add_argument("--upstream-timeout", type=float, default=600.0)
+    record.add_argument(
+        "--auth-token",
+        default=os.environ.get("UNI_REPLAY_UPSTREAM_TOKEN"),
+        help="bearer token for the real upstream (env UNI_REPLAY_UPSTREAM_TOKEN); never stored on disk",
+    )
+
+    replay = sub.add_parser("replay", help="replay a recording with no model at all")
+    replay.add_argument("--recording-id", required=True)
+    replay.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
+    replay.add_argument("--runs", nargs="*", default=None, help="subset of recorded run ids (default: all)")
+    replay.add_argument("--replicas", type=int, default=1)
+    replay.add_argument("--log-root", type=Path, default=Path("runs/replay-logs"))
+    replay.add_argument("--host", default="127.0.0.1")
+    replay.add_argument("--port", type=int, default=0)
+    replay.add_argument("--concurrency", type=int, default=1)
+    replay.add_argument("--timeout", type=float, default=1800.0)
+    replay.add_argument("--no-verify", action="store_true", help="skip blob hash verification on load")
+    replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
+
+    selfcheck = sub.add_parser("selfcheck", help="verify record/replay without a real model")
+    selfcheck.add_argument("--work-dir", type=Path, default=None)
+    selfcheck.add_argument("--sandbox", choices=("auto", "docker", "local"), default="auto")
+    selfcheck.add_argument("--image", default="python:3.12", help="docker image for the agent sandbox")
+    selfcheck.add_argument("--keep", action="store_true", help="keep the self-check working directory")
+    return parser
+
+
+def _ensure_uni_agent(command: str) -> None:
+    """Make ``uni_agent`` importable without installing the framework.
+
+    The plugin only needs uni-agent's task/agent/tool layer; pointing
+    UNI_AGENT_REPO at a checkout is enough because the package is pure Python.
+    """
+    if command not in {"record", "replay", "selfcheck"}:
+        return
+    try:
+        import uni_agent  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    repo = os.environ.get("UNI_AGENT_REPO")
+    if repo:
+        sys.path.insert(0, repo)
+        try:
+            import uni_agent  # noqa: F401
+
+            return
+        except ImportError as exc:
+            raise SystemExit(f"UNI_AGENT_REPO={repo!r} does not provide a usable uni_agent package: {exc}")
+    raise SystemExit(
+        "uni-agent is not importable. Install uni-agent, or point UNI_AGENT_REPO at a\n"
+        "uni-agent checkout (e.g. /home/xc/agent/uni-agent-official)."
+    )
+
+
+def _load_job(path: Path) -> dict[str, Any]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        raw = {"runs": raw}
+    if not isinstance(raw, dict) or not raw.get("runs"):
+        raise SystemExit(f"job {path} must be an object with a non-empty 'runs' list")
+    specs = []
+    seen: set[str] = set()
+    for position, entry in enumerate(raw["runs"], 1):
+        task = entry.get("task")
+        if not isinstance(task, dict) or not task.get("name"):
+            raise SystemExit(f"job run #{position}: 'task' must be a mapping with a 'name'")
+        run_id = str(entry.get("run_id") or f"run-{position:04d}")
+        try:
+            validate_run_id(run_id)
+        except ValueError as exc:
+            raise SystemExit(f"job run #{position}: {exc}")
+        if run_id in seen:
+            raise SystemExit(f"job run #{position}: duplicate run id {run_id!r}")
+        seen.add(run_id)
+        specs.append(
+            {
+                "run_id": run_id,
+                "task_config": task,
+                "model_name": entry.get("model_name", raw.get("model_name")),
+                "timeout_s": entry.get("timeout_s", raw.get("timeout_s")),
+            }
+        )
+    return {
+        "specs": specs,
+        "imports": list(raw.get("imports") or []),
+        "model_name": raw.get("model_name"),
+    }
+
+
+def _import_modules(names: list[str]) -> None:
+    for name in names:
+        importlib.import_module(name)
+
+
+async def _cmd_record(args: argparse.Namespace) -> int:
+    from . import runner
+    from .store import RecordingWriter
+
+    job = _load_job(args.job)
+    _import_modules(job["imports"])
+
+    specs = [
+        runner.RunSpec(
+            run_id=spec["run_id"],
+            task_config=spec["task_config"],
+            model_name=spec["model_name"],
+            timeout_s=spec["timeout_s"],
+        )
+        for spec in job["specs"]
+    ]
+    recording_id = args.recording_id or datetime.now().strftime("rec-%Y%m%d-%H%M%S")
+    manifest = Manifest.new(recording_id, uni_agent_commit=runner.uni_agent_commit(), plugin_version=__version__)
+    writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
+    outcomes = await runner.record_runs(
+        specs,
+        writer=writer,
+        upstream_base=args.upstream,
+        auth_token=args.auth_token,
+        host=args.host,
+        port=args.port,
+        log_root=args.log_root,
+        concurrency=args.concurrency,
+        upstream_timeout=args.upstream_timeout,
+        run_notes={"imports": job["imports"]},
+    )
+    manifest_path = writer.finalize({outcome.run_id: outcome for outcome in outcomes})
+
+    print(f"recording: {manifest_path}")
+    for outcome in outcomes:
+        stats = outcome.boundary_stats or {}
+        status = "ok" if outcome.error is None else f"error: {outcome.error}"
+        print(
+            f"  {outcome.run_id}: reward={outcome.reward} finished={outcome.finished} "
+            f"exchanges={stats.get('exchanges', 0)} ({status})"
+        )
+    incomplete = [o for o in outcomes if (o.boundary_stats or {}).get("incomplete")]
+    if incomplete:
+        print(
+            f"ERROR: {len(incomplete)} run(s) have incomplete exchanges; the recording is marked incomplete",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+async def _cmd_replay(args: argparse.Namespace) -> int:
+    from . import runner
+    from .store import Recording
+
+    recording = Recording.load(args.recordings_dir, args.recording_id, verify=not args.no_verify)
+    for run_id in recording.run_ids():
+        _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
+
+    outcomes, run_map = await runner.replay_runs(
+        recording,
+        run_ids=args.runs,
+        replicas=args.replicas,
+        host=args.host,
+        port=args.port,
+        log_root=args.log_root,
+        concurrency=args.concurrency,
+        timeout_s=args.timeout,
+    )
+
+    report: dict[str, Any] = {"recording_id": recording.recording_id, "runs": [], "passed": True}
+    for outcome in outcomes:
+        recorded = recording.outcome(run_map[outcome.run_id])
+        diffs = runner.compare_outcomes(recorded, outcome)
+        report["runs"].append(
+            {
+                "run_id": outcome.run_id,
+                "reward": outcome.reward,
+                "recorded_reward": recorded.reward if recorded else None,
+                "finished": outcome.finished,
+                "recorded_finished": recorded.finished if recorded else None,
+                "matched": (outcome.boundary_stats or {}).get("matched", 0),
+                "total": (outcome.boundary_stats or {}).get("total", 0),
+                "remaining": (outcome.boundary_stats or {}).get("remaining", 0),
+                "misses": (outcome.boundary_stats or {}).get("misses", 0),
+                "error": outcome.error,
+                "diffs": diffs,
+            }
+        )
+        if diffs:
+            report["passed"] = False
+
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+        print(f"replay report: {args.out}")
+    for run in report["runs"]:
+        status = "ok" if not run["diffs"] else "MISMATCH"
+        print(
+            f"  {run['run_id']}: reward={run['reward']} (recorded {run['recorded_reward']}) "
+            f"matched={run['matched']}/{run['total']} [{status}]"
+        )
+        for diff in run["diffs"]:
+            print(f"    - {diff}")
+    return 0 if report["passed"] else 1
+
+
+async def _cmd_selfcheck(args: argparse.Namespace) -> int:
+    from . import selfcheck
+
+    return await selfcheck.run(sandbox=args.sandbox, image=args.image, work_dir=args.work_dir, keep=args.keep)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    _ensure_uni_agent(args.command)
+    if args.command == "record":
+        return asyncio.run(_cmd_record(args))
+    if args.command == "replay":
+        return asyncio.run(_cmd_replay(args))
+    if args.command == "selfcheck":
+        return asyncio.run(_cmd_selfcheck(args))
+    return 2

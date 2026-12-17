@@ -1,0 +1,96 @@
+# uni-agent trajectory record/replay
+
+Record what a uni-agent run sends to its model endpoint, then replay the run
+with **no model at all**: the boundary server answers from the recording,
+agents and sandboxes keep running for real, and anything that cannot be
+matched fails closed.
+
+Design: record/replay at the model HTTP boundary while tasks, agents, tools
+and sandboxes keep executing for real; uni-agent itself stays untouched (the
+plugin only talks to the public `TaskConfigResolver` / `get_task` /
+`Task.run()` APIs).
+
+## Layout
+
+    src/uni_agent_replay/
+    ├── httpapp.py        # in-process aiohttp hosting
+    ├── canonical.py      # canonical JSON + digests
+    ├── models.py         # manifest / run / exchange records
+    ├── protocols.py      # request structure summaries (chat-aware)
+    ├── matcher.py        # per-run fail-closed matching
+    ├── store.py          # recording layout, atomic writes, verified loading
+    ├── server.py         # RecordBoundary / ReplayBoundary
+    ├── fake_upstream.py  # scripted OpenAI-compatible endpoint for tests
+    ├── runner.py         # drives real uni-agent tasks (the only uni-agent layer)
+    ├── smoke.py          # example "replay_smoke" task
+    ├── selfcheck.py      # offline end-to-end verification
+    └── cli.py            # record / replay / selfcheck
+
+`uni_agent` is imported only by `runner.py` and `smoke.py`; everything else is
+framework-free pure Python.
+
+## Install (no changes to uni-agent)
+
+    cd /home/xc/trajectory-record-replay/uni-agent-trajectory-replay
+    uv venv --python 3.12 .venv
+    uv pip install --python .venv/bin/python -e ".[dev]"
+    export UNI_AGENT_REPO=/home/xc/agent/uni-agent-official
+
+The plugin only needs uni-agent's task/agent/tool layer, so a checkout on
+`PYTHONPATH` is enough; nothing is installed into uni-agent's own repo.
+`run.sh` wraps the last two lines.
+
+## Self-check (no real model needed)
+
+    ./run.sh selfcheck --sandbox auto --image uni-demo:python312
+
+* Case 1 streams an SSE response through the boundary, then replays it
+  byte-for-byte after the upstream is gone; a request whose tool-result text
+  differs must still match (the summarizer ignores tool content).
+* Case 2 records a scripted ReAct episode against a fake model, shuts the
+  model down, and replays the same task in a fresh sandbox: reward, finished
+  flag, file content and exchange consumption must all match.
+
+## Record
+
+    ./run.sh record --job examples/smoke-job.json --upstream http://127.0.0.1:8000/v1
+
+Job format: an object with `model_name`, optional `timeout_s`, optional
+`imports` (modules that register custom tasks, e.g.
+`uni_agent_replay.smoke`), and a `runs` list. Each run has a `run_id` and a
+model-free `task` config (the same shape a dataset sample carries). The
+per-run model URL is injected at resolve time; the upstream auth token is
+passed via `--auth-token` / `UNI_REPLAY_UPSTREAM_TOKEN` and never stored.
+
+## Replay
+
+    ./run.sh replay --recording-id rec-20261217-... --replicas 1 --out report.json
+
+Replay re-uses the task configs stored in the recording, runs each episode in
+a fresh sandbox, and exits non-zero on any of: task error, unconsumed
+exchanges, replay misses, or reward/accuracy/finished divergence from the
+recorded run. `--replicas N` runs N copies of each recorded run (distinct
+run ids, distinct match states) for later stress work.
+
+## Guarantees
+
+- Replay configures no upstream; misses return HTTP 409 and never fall back.
+- Requests and responses are stored as raw bytes with sha256; replay serves
+  the recorded bytes with the recorded status and content headers.
+- Matching keys on conversation structure (roles, user/system content,
+  assistant tool calls, tool schemas, model, stream flag) and deliberately
+  ignores tool-result *text*; anything else diverges -> fail closed.
+- Each replay run (including each replica) has its own cursor over the
+  immutable recording.
+- A recording only loads when its manifest is complete (every exchange
+  finished); crash-truncated recordings fail loudly.
+
+## Phase-1 scope
+
+- OpenAI Chat Completions is the only protocol-aware summarizer; other
+  bodies fall back to an opaque digest and fail closed if bytes differ.
+- Host-side agents (ReAct, mem_agent, ...) work as-is; in-sandbox agents
+  (Claude Code, Codex, DSH) additionally need a boundary URL reachable from
+  the sandbox (`--host 0.0.0.0` + host-gateway routing) — next phase.
+- One process hosts the boundary and the runner together; scaling the data
+  plane out is a later step.
