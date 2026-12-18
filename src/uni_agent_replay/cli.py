@@ -178,6 +178,15 @@ async def _cmd_record(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    # Manifest-level completeness covers exchanges that were lost before the
+    # stats could count them (cancellation, persistence failure): fail closed.
+    if not json.loads(manifest_path.read_text(encoding="utf-8")).get("complete"):
+        print(
+            "ERROR: the recording is marked incomplete (lost or half-persisted exchanges); "
+            "it cannot be replayed",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

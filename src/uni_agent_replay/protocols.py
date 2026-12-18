@@ -33,9 +33,12 @@ def summarize_request(method: str, path: str, body: bytes, content_type: str | N
     if method == "GET" or not body:
         return RequestSummary("http-v1", digest_value({"method": method, "path": path}), None, None)
     parsed = _load_json(body)
-    if parsed is None:
-        return _opaque(method, path, body)
-    if isinstance(parsed, dict) and path == CHAT_COMPLETIONS_PATH and isinstance(parsed.get("messages"), list):
+    if (
+        isinstance(parsed, dict)
+        and path == CHAT_COMPLETIONS_PATH
+        and isinstance(parsed.get("messages"), list)
+        and all(isinstance(message, dict) for message in parsed["messages"])
+    ):
         return _summarize_openai_chat(method, path, parsed)
     return _opaque(method, path, body)
 

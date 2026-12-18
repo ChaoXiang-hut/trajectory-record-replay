@@ -103,6 +103,16 @@ class RecordBoundary:
         if not complete:
             entry["incomplete"] += 1
 
+    async def _commit_incomplete(
+        self, run_id: str, run_writer, record: ExchangeRecord, body: bytes, chunks: list[ChunkRecord]
+    ) -> None:
+        """Persist a failed exchange; a persistence failure poisons the run."""
+        try:
+            await run_writer.commit_exchange(record, body, chunks)
+        except Exception:
+            run_writer.mark_poisoned(f"could not persist exchange {record.index}")
+            logger.exception("run %s: failed to persist exchange %d", run_id, record.index)
+
     async def _handle(self, request: web.Request) -> web.StreamResponse:
         run_id = request.match_info["run_id"]
         path = _full_path(request, request.match_info.get("tail") or "")
@@ -173,18 +183,30 @@ class RecordBoundary:
                 record.upstream_done_at = time.time()
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             record.error = f"upstream {type(exc).__name__}: {exc}"
-            run_writer.discard_response(index)
-            await run_writer.commit_exchange(record, body, chunks)
+            await self._commit_incomplete(run_id, run_writer, record, body, chunks)
             self._note(run_id, False)
             if response is None:
                 return _error(502, record.error, kind="upstream_error")
             raise  # mid-stream: dropping the connection shows the truncation
         except ConnectionError as exc:
             record.error = f"client {type(exc).__name__}: {exc}"
-            run_writer.discard_response(index)
-            await run_writer.commit_exchange(record, body, chunks)
+            await self._commit_incomplete(run_id, run_writer, record, body, chunks)
             self._note(run_id, False)
             raise
+        except asyncio.CancelledError:
+            # Shutdown/disconnect cancellation: no commit attempt (the index
+            # hole makes finalize mark this run incomplete); drop the blob.
+            raise
+        except Exception as exc:
+            # Unexpected failure (malformed request, disk error, ...): record
+            # the evidence and fail closed via the incomplete path.
+            record.error = f"internal {type(exc).__name__}: {exc}"
+            await self._commit_incomplete(run_id, run_writer, record, body, chunks)
+            self._note(run_id, False)
+            raise
+        finally:
+            if not record.complete:
+                run_writer.discard_response(index)  # idempotent; cleans the .part on any failed path
 
         record.response_bytes = total
         record.response_sha256 = hasher.hexdigest()

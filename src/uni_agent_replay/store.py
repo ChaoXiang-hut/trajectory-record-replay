@@ -90,6 +90,7 @@ class RunWriter:
         self._lock = asyncio.Lock()
         self._next_index = 0
         self._records: list[ExchangeRecord] = []
+        self._poisoned = False
 
     async def next_index(self) -> int:
         async with self._lock:
@@ -107,6 +108,11 @@ class RunWriter:
     def discard_response(self, index: int) -> None:
         with contextlib.suppress(OSError):
             self.response_part_path(index).unlink()
+
+    def mark_poisoned(self, reason: str | None = None) -> None:
+        """Flag this run as unreliably persisted; finalize will mark it incomplete."""
+        self._poisoned = True
+        logger.error("run %s: recording poisoned%s", self._meta.run_id, f" ({reason})" if reason else "")
 
     async def commit_exchange(
         self,
@@ -135,7 +141,13 @@ class RunWriter:
         _atomic_write_json(self.run_dir / _OUTCOME_FILE, outcome.as_dict())
 
     def all_exchanges_complete(self) -> bool:
-        return all(r.complete for r in self._records)
+        # Fail-closed invariant: every assigned arrival index must have a
+        # committed record, and all committed records must be complete. A
+        # lost or half-persisted exchange (crash, disk error, cancellation)
+        # can never produce a replayable "complete" recording.
+        if self._poisoned:
+            return False
+        return self._next_index == len(self._records) and all(r.complete for r in self._records)
 
     def summary(self, outcome: RunOutcome | None) -> RunSummary:
         return RunSummary(

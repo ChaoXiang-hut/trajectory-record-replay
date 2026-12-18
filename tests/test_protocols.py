@@ -65,3 +65,13 @@ def test_non_json_bodies_are_opaque() -> None:
     right = summarize_request("POST", "/v1/other", b"raw-b", CT)
     assert left.kind == "opaque-v1"
     assert left.digest != right.digest
+
+
+def test_malformed_messages_fall_back_to_opaque() -> None:
+    """A non-dict message cannot be normalized structurally; fail safe, not crash."""
+    body = json.dumps({"model": "m", "messages": ["not-a-dict"]}).encode()
+    summary = summarize_request("POST", PATH, body, CT)
+    assert summary.kind == "opaque-v1"
+    # The opaque digest still distinguishes different malformed bodies.
+    other = summarize_request("POST", PATH, json.dumps({"model": "m", "messages": [42]}).encode(), CT)
+    assert summary.digest != other.digest
