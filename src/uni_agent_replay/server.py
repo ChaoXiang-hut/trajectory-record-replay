@@ -291,7 +291,14 @@ class ReplayBoundary:
     also gives every replica its own match state.
     """
 
-    def __init__(self, recording: Recording, *, run_map: Mapping[str, str], boundary_token: str | None = None):
+    def __init__(
+        self,
+        recording: Recording,
+        *,
+        run_map: Mapping[str, str],
+        boundary_token: str | None = None,
+        relocate: Mapping[str, str] | None = None,
+    ):
         self._recording = recording
         self._run_map = dict(run_map)
         self._recording_run_ids = set(recording.run_ids())
@@ -304,6 +311,7 @@ class ReplayBoundary:
         self._token = boundary_token
         self._pacing = False
         self._pacing_max_s = 0.0
+        self._relocate = {old.encode(): new.encode() for old, new in (relocate or {}).items()}
         self._server = AppServer(web.Application(client_max_size=_MAX_BODY_BYTES))
         self._server.app.router.add_get("/healthz", self._health)
         self._server.app.router.add_get("/stats", self._stats_handler)
@@ -397,6 +405,11 @@ class ReplayBoundary:
                 await asyncio.sleep(delay)
 
         blob = await asyncio.to_thread(self._recording.read_response, self._run_map[run_id], record.index)
+        if self._relocate:
+            # Explicit path rewrite for replays that run in a different workdir;
+            # documented as a deliberate transform of the recorded bytes.
+            for old, new in self._relocate.items():
+                blob = blob.replace(old, new)
         # Load-time verification already hashed every blob; only re-hash when
         # the recording was loaded with --no-verify.
         if len(blob) != record.response_bytes or (

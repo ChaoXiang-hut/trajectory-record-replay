@@ -231,6 +231,7 @@ async def replay_runs(
     boundary_token: str | None = None,
     agent_host: str | None = None,
     pacing: bool = False,
+    relocate: Mapping[str, str] | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
     """Replay recorded runs with the model replaced by the recording.
 
@@ -257,7 +258,7 @@ async def replay_runs(
     if not specs:
         raise ValueError("no runs selected for replay")
 
-    boundary = ReplayBoundary(recording, run_map=run_map, boundary_token=boundary_token)
+    boundary = ReplayBoundary(recording, run_map=run_map, boundary_token=boundary_token, relocate=relocate)
     if pacing:
         boundary.enable_pacing()
     base = await boundary.start(host, port)

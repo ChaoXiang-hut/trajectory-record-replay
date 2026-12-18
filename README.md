@@ -63,6 +63,12 @@ per-run model URL is injected at resolve time; the upstream auth token is
 read from `UNI_REPLAY_UPSTREAM_TOKEN` (env only — never on the command
 line, never stored).
 
+Batch mode reads a JSONL dataset in the uni-agent inference shape instead
+(one run per row, prompt carried from the row):
+
+    ./run.sh record --dataset rows.jsonl --model-name my-model \
+        --upstream http://127.0.0.1:8000/v1 --timeout 1800
+
 ## Replay
 
     ./run.sh replay --recording-id rec-20261217-... --replicas 1 --out report.json
@@ -72,6 +78,19 @@ a fresh sandbox, and exits non-zero on any of: task error, unconsumed
 exchanges, replay misses, or reward/accuracy/finished divergence from the
 recorded run. `--replicas N` runs N copies of each recorded run (distinct
 run ids, distinct match states) for later stress work.
+`--pacing` serves each exchange with its recorded model service time for
+scheduler research. `--relocate FROM:TO` rewrites recorded absolute paths in
+served responses when the replay runs in a different workdir (a deliberate,
+logged transform of the recorded bytes). Retried/4xx/5xx model responses are
+recorded and replayed faithfully by design — a replay reproduces the
+recorded trajectory, failures included.
+
+## Verify
+
+    ./run.sh verify --recording-id rec-20261217-... --report runs/report.json
+
+Deep-checks a replay report against its recording later (reward, finished,
+extra_info, stats), without re-running anything.
 
 ## Guarantees
 

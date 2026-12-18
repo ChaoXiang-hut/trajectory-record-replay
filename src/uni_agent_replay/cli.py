@@ -25,7 +25,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     record = sub.add_parser("record", help="run tasks against a real model and record the traffic")
-    record.add_argument("--job", type=Path, required=True, help="JSON job file (see examples/smoke-job.json)")
+    record.add_argument("--job", type=Path, default=None, help="JSON job file (see examples/smoke-job.json)")
+    record.add_argument(
+        "--dataset",
+        type=Path,
+        default=None,
+        help="JSONL dataset in the uni-agent inference shape "
+        "(rows with prompt + extra_info.tools_kwargs.task), one run per row",
+    )
     record.add_argument("--upstream", required=True, help="real model base URL, e.g. http://host:8000/v1")
     record.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
     record.add_argument("--recording-id", default=None)
@@ -40,6 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
         "agents (binds the boundary on 0.0.0.0, injects the docker host-gateway route)",
     )
     record.add_argument("--upstream-timeout", type=float, default=600.0)
+    record.add_argument("--model-name", default=None, help="model name for dataset mode (job files carry their own)")
+    record.add_argument("--timeout", type=float, default=None, help="per-run timeout in dataset mode")
     record.add_argument(
         "--boundary-token",
         default=os.environ.get("UNI_REPLAY_BOUNDARY_TOKEN"),
@@ -60,6 +69,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent-host",
         default=None,
         help="hostname agents use to reach the boundary, e.g. host.docker.internal for in-sandbox agents",
+    )
+    replay.add_argument(
+        "--relocate",
+        action="append",
+        default=None,
+        metavar="FROM:TO",
+        help="rewrite a recorded path prefix in served responses (e.g. /goa:/testbed) when the "
+        "replay runs in a different workdir; repeatable",
     )
     replay.add_argument("--timeout", type=float, default=1800.0)
     replay.add_argument(
@@ -153,6 +170,31 @@ def _load_job(path: Path) -> dict[str, Any]:
     }
 
 
+def _load_dataset(path: Path, model_name: str | None, timeout_s: float | None) -> dict[str, Any]:
+    """One run per JSONL row in the uni-agent inference dataset shape."""
+    specs = []
+    for position, line in enumerate(
+        (line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()), 1
+    ):
+        row = json.loads(line)
+        task = ((row.get("extra_info") or {}).get("tools_kwargs") or {}).get("task")
+        if not isinstance(task, dict) or not task.get("name"):
+            raise SystemExit(f"{path}:{position}: row needs extra_info.tools_kwargs.task with a 'name'")
+        if row.get("prompt") is not None:
+            task = {**task, "prompt": row["prompt"]}
+        specs.append(
+            {
+                "run_id": f"run-{position:04d}",
+                "task_config": task,
+                "model_name": model_name,
+                "timeout_s": timeout_s,
+            }
+        )
+    if not specs:
+        raise SystemExit(f"dataset {path} contains no rows")
+    return {"specs": specs, "imports": [], "model_name": model_name}
+
+
 def _import_modules(names: list[str]) -> None:
     for name in names:
         importlib.import_module(name)
@@ -170,7 +212,9 @@ async def _cmd_record(args: argparse.Namespace) -> int:
     from . import runner
     from .store import RecordingWriter
 
-    job = _load_job(args.job)
+    if bool(args.job) == bool(args.dataset):
+        raise SystemExit("provide exactly one of --job or --dataset")
+    job = _load_job(args.job) if args.job else _load_dataset(args.dataset, args.model_name, args.timeout)
     _import_modules(job["imports"])
 
     specs = [
@@ -259,6 +303,7 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         boundary_token=args.boundary_token,
         agent_host=args.agent_host,
         pacing=args.pacing,
+        relocate=dict(pair.split(":", 1) for pair in args.relocate or []),
     )
 
     report: dict[str, Any] = {
