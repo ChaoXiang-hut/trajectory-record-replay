@@ -149,7 +149,12 @@ class RunWriter:
         line = json.dumps(record.as_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
         async with self._commit_lock:  # separate from the index lock: a slow fsync never blocks new arrivals
             await asyncio.to_thread(
-                _write_exchange_files, req_blob, chunks_blob, request_body, payload, line,
+                _write_exchange_files,
+                req_blob,
+                chunks_blob,
+                request_body,
+                payload,
+                line,
                 self.run_dir / _EXCHANGES_FILE,
             )
         self._records.append(record)
@@ -303,14 +308,12 @@ class Recording:
         return self.exchanges(run_id)[index].response_blob.read_bytes()
 
     @classmethod
-    def load(cls, root: Path, recording_id: str, *, verify: bool = True) -> "Recording":
+    def load(cls, root: Path, recording_id: str, *, verify: bool = True) -> Recording:
         validate_run_id(recording_id)  # also guards Path(root) / recording_id against traversal
         base = Path(root) / recording_id
         manifest = Manifest.from_dict(_read_json(base / _MANIFEST_FILE))
         if manifest.schema_version != SCHEMA_VERSION:
-            raise ValueError(
-                f"unsupported recording schema {manifest.schema_version} (expected {SCHEMA_VERSION})"
-            )
+            raise ValueError(f"unsupported recording schema {manifest.schema_version} (expected {SCHEMA_VERSION})")
         if not manifest.complete:
             raise ValueError(f"recording {recording_id!r} is not complete")
 
@@ -341,7 +344,9 @@ class Recording:
             outcome_path = run_dir / _OUTCOME_FILE
             if outcome_path.exists():
                 outcomes[run_id] = RunOutcome.from_dict(_read_json(outcome_path))
-        return cls(root=Path(root), manifest=manifest, exchanges=exchanges, metas=metas, outcomes=outcomes, verified=verify)
+        return cls(
+            root=Path(root), manifest=manifest, exchanges=exchanges, metas=metas, outcomes=outcomes, verified=verify
+        )
 
 
 def _verify_blobs(run_id: str, exchange: LoadedExchange, *, verify: bool) -> None:
@@ -354,9 +359,7 @@ def _verify_blobs(run_id: str, exchange: LoadedExchange, *, verify: bool) -> Non
             raise ValueError(f"run {run_id}: exchange {record.index}: missing {label} blob {path}")
         actual_bytes = path.stat().st_size
         if actual_bytes != expected_bytes:
-            raise ValueError(
-                f"exchange {record.index}: {label} blob size {actual_bytes} != recorded {expected_bytes}"
-            )
+            raise ValueError(f"exchange {record.index}: {label} blob size {actual_bytes} != recorded {expected_bytes}")
         if verify and expected_sha:
             actual_sha = sha256_bytes(path.read_bytes())
             if actual_sha != expected_sha:

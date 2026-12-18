@@ -229,7 +229,11 @@ async def _case_agent_record_replay(work: Path, *, sandbox: str, image: str) -> 
         {
             "kind": "json",
             "body": chat_response(
-                tool_calls=[tool_call("call-2", "str_replace_editor", {"command": "view", "path": "/tmp/replay-smoke/hello.txt"})]
+                tool_calls=[
+                    tool_call(
+                        "call-2", "str_replace_editor", {"command": "view", "path": "/tmp/replay-smoke/hello.txt"}
+                    )
+                ]
             ),
         },
         {"kind": "json", "body": chat_response(content="Created and verified hello.txt.")},

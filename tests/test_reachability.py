@@ -10,18 +10,13 @@ def test_agent_base_url_defaults_to_boundary_host() -> None:
 
 
 def test_agent_base_url_rewrites_host_only() -> None:
-    assert (
-        _agent_base_url("http://127.0.0.1:45678", "host.docker.internal")
-        == "http://host.docker.internal:45678"
-    )
+    assert _agent_base_url("http://127.0.0.1:45678", "host.docker.internal") == "http://host.docker.internal:45678"
 
 
 def test_host_gateway_flag_injected_for_docker_only_and_idempotently() -> None:
     config = {"name": "t", "sandbox": {"provider": "docker", "image": "x"}}
     injected = inject_docker_host_gateway(config, "host.docker.internal")
-    assert injected["sandbox"]["sandbox_kwargs"]["run_args"] == [
-        "--add-host=host.docker.internal:host-gateway"
-    ]
+    assert injected["sandbox"]["sandbox_kwargs"]["run_args"] == ["--add-host=host.docker.internal:host-gateway"]
     assert config == {"name": "t", "sandbox": {"provider": "docker", "image": "x"}}  # input untouched
     again = inject_docker_host_gateway(injected, "host.docker.internal")
     assert again == injected  # no duplicate flag

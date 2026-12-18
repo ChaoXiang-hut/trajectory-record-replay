@@ -12,7 +12,6 @@ import logging
 from typing import Any
 
 from pydantic import Field
-
 from uni_agent.tasks import Task, TaskConfig, TaskResult
 from uni_agent.tasks.registry import register_task
 

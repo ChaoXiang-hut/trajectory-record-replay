@@ -9,10 +9,10 @@ import aiohttp
 from uni_agent_replay.fake_upstream import FakeUpstream
 from uni_agent_replay.models import Manifest, RunMeta, now_iso
 from uni_agent_replay.server import (
-    RecordBoundary,
-    _filter_headers,
     _REQUEST_HEADER_DROP,
     _RESPONSE_HEADER_DROP,
+    RecordBoundary,
+    _filter_headers,
 )
 from uni_agent_replay.store import RecordingWriter
 

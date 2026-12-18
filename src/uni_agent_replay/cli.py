@@ -100,7 +100,7 @@ def _ensure_uni_agent(command: str) -> None:
 
             return
         except ImportError as exc:
-            raise SystemExit(f"UNI_AGENT_REPO={repo!r} does not provide a usable uni_agent package: {exc}")
+            raise SystemExit(f"UNI_AGENT_REPO={repo!r} does not provide a usable uni_agent package: {exc}") from exc
     raise SystemExit(
         "uni-agent is not importable. Install uni-agent, or point UNI_AGENT_REPO at a\n"
         "uni-agent checkout (e.g. /home/xc/agent/uni-agent-official)."
@@ -123,7 +123,7 @@ def _load_job(path: Path) -> dict[str, Any]:
         try:
             validate_run_id(run_id)
         except ValueError as exc:
-            raise SystemExit(f"job run #{position}: {exc}")
+            raise SystemExit(f"job run #{position}: {exc}") from exc
         if run_id in seen:
             raise SystemExit(f"job run #{position}: duplicate run id {run_id!r}")
         seen.add(run_id)
@@ -168,7 +168,7 @@ async def _cmd_record(args: argparse.Namespace) -> int:
     try:
         writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
     except FileExistsError as exc:
-        raise SystemExit(f"ERROR: {exc}; use a different --recording-id or remove the old directory")
+        raise SystemExit(f"ERROR: {exc}; use a different --recording-id or remove the old directory") from exc
     outcomes = await runner.record_runs(
         specs,
         writer=writer,
@@ -211,8 +211,7 @@ async def _cmd_record(args: argparse.Namespace) -> int:
     # stats could count them (cancellation, persistence failure): fail closed.
     if not json.loads(manifest_path.read_text(encoding="utf-8")).get("complete"):
         print(
-            "ERROR: the recording is marked incomplete (lost or half-persisted exchanges); "
-            "it cannot be replayed",
+            "ERROR: the recording is marked incomplete (lost or half-persisted exchanges); it cannot be replayed",
             file=sys.stderr,
         )
         return 1

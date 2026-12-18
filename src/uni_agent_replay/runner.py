@@ -199,9 +199,7 @@ async def record_runs(
                     notes=notes,
                 )
             )
-            effective = dataclasses.replace(
-                spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host)
-            )
+            effective = dataclasses.replace(spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host))
             outcome = await run_spec(
                 effective,
                 base_url=f"{agent_base}/rec/{spec.run_id}/v1",
@@ -242,9 +240,7 @@ async def replay_runs(
     selected = list(run_ids) if run_ids is not None else recording.run_ids()
     unknown = [run_id for run_id in selected if run_id not in recording.run_ids()]
     if unknown:
-        raise ValueError(
-            f"unknown recorded run id(s) {unknown}; available: {recording.run_ids()}"
-        )
+        raise ValueError(f"unknown recorded run id(s) {unknown}; available: {recording.run_ids()}")
     run_map = build_replay_run_map(selected, replicas)
     specs: list[RunSpec] = []
     for replay_id, recorded_id in run_map.items():
@@ -268,9 +264,7 @@ async def replay_runs(
     async def _run_one(spec: RunSpec) -> RunOutcome:
         async with semaphore:
             url = f"{agent_base}/rep/{recording.recording_id}/{spec.run_id}/v1"
-            effective = dataclasses.replace(
-                spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host)
-            )
+            effective = dataclasses.replace(spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host))
             outcome = await run_spec(
                 effective, base_url=url, log_root=log_root, api_key=boundary_token or API_KEY_PLACEHOLDER
             )

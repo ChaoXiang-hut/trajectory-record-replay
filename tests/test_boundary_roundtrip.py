@@ -18,9 +18,7 @@ from uni_agent_replay.store import Recording, RecordingWriter
 
 
 def _writer(root, recording_id: str) -> RecordingWriter:
-    return RecordingWriter(
-        root, recording_id, Manifest.new(recording_id, uni_agent_commit=None, plugin_version="test")
-    )
+    return RecordingWriter(root, recording_id, Manifest.new(recording_id, uni_agent_commit=None, plugin_version="test"))
 
 
 def _begin(writer: RecordingWriter, run_id: str = "r1") -> None:
@@ -144,9 +142,7 @@ def test_replay_miss_returns_409_and_unknown_run_404(tmp_path):
         base = await boundary.start()
         try:
             async with aiohttp.ClientSession() as client:
-                async with client.post(
-                    f"{base}/rec/r1/v1/chat/completions", json=PLAIN_REQUEST
-                ) as resp:
+                async with client.post(f"{base}/rec/r1/v1/chat/completions", json=PLAIN_REQUEST) as resp:
                     await resp.read()
         finally:
             await boundary.stop()
@@ -162,14 +158,10 @@ def test_replay_miss_returns_409_and_unknown_run_404(tmp_path):
         base = await boundary.start()
         try:
             async with aiohttp.ClientSession() as client:
-                async with client.post(
-                    f"{base}/rep/rec-miss/r1/v1/chat/completions", json=STREAM_REQUEST
-                ) as resp:
+                async with client.post(f"{base}/rep/rec-miss/r1/v1/chat/completions", json=STREAM_REQUEST) as resp:
                     miss_status = resp.status
                     miss_body = await resp.json()
-                async with client.post(
-                    f"{base}/rep/rec-miss/other/v1/chat/completions", json=PLAIN_REQUEST
-                ) as resp:
+                async with client.post(f"{base}/rep/rec-miss/other/v1/chat/completions", json=PLAIN_REQUEST) as resp:
                     unknown_status = resp.status
             stats = boundary.stats()
         finally:
@@ -216,9 +208,7 @@ def test_error_responses_are_counted_and_replayed(tmp_path):
         base = await boundary.start()
         try:
             async with aiohttp.ClientSession() as client:
-                async with client.post(
-                    f"{base}/rep/rec-err/r1/v1/chat/completions", json=STREAM_REQUEST
-                ) as resp:
+                async with client.post(f"{base}/rep/rec-err/r1/v1/chat/completions", json=STREAM_REQUEST) as resp:
                     body = await resp.read()
                     status = resp.status
         finally:

@@ -75,7 +75,9 @@ class FakeUpstream(AppServer):
             return web.json_response({"error": {"message": "request body must be JSON"}}, status=400)
         messages = body.get("messages") or []
         turn = max(0, (len(messages) - 1) // 2)
-        entry = self._turns[min(turn, len(self._turns) - 1)] if self._turns else {"kind": "json", "body": chat_response()}
+        entry = (
+            self._turns[min(turn, len(self._turns) - 1)] if self._turns else {"kind": "json", "body": chat_response()}
+        )
         if entry["kind"] == "echo":
             return web.json_response({"headers": dict(request.headers)}, headers=entry.get("headers"))
         if entry["kind"] == "sse":

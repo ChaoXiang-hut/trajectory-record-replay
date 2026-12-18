@@ -13,7 +13,8 @@ import hashlib
 import logging
 import os
 import time
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import aiohttp
 from aiohttp import web
@@ -213,7 +214,9 @@ class RecordBoundary:
         total = 0
         tail = bytearray()  # last bytes seen, to verify SSE termination
         try:
-            async with client.request(request.method, self._upstream_base + path, data=body, headers=headers) as upstream:
+            async with client.request(
+                request.method, self._upstream_base + path, data=body, headers=headers
+            ) as upstream:
                 record.upstream_started_at = time.time()
                 record.response_status = upstream.status
                 record.response_content_type = upstream.headers.get("Content-Type")
@@ -294,8 +297,7 @@ class ReplayBoundary:
         self._recording_run_ids = set(recording.run_ids())
         self._states: dict[str, ReplayRunState] = {}
         self._totals = {
-            replay_id: len(recording.exchanges(recorded_id))
-            for replay_id, recorded_id in self._run_map.items()
+            replay_id: len(recording.exchanges(recorded_id)) for replay_id, recorded_id in self._run_map.items()
         }
         self._miss_counts: dict[str, int] = {}
         self._miss_examples: dict[str, list[dict[str, Any]]] = {}
@@ -303,9 +305,7 @@ class ReplayBoundary:
         self._server = AppServer(web.Application(client_max_size=_MAX_BODY_BYTES))
         self._server.app.router.add_get("/healthz", self._health)
         self._server.app.router.add_get("/stats", self._stats_handler)
-        self._server.app.router.add_route(
-            "*", "/rep/{recording_id}/{run_id}/v1/{tail:.*}", self._handle
-        )
+        self._server.app.router.add_route("*", "/rep/{recording_id}/{run_id}/v1/{tail:.*}", self._handle)
 
     async def start(self, host: str = "127.0.0.1", port: int = 0) -> str:
         _require_token_when_exposed(host, self._token)

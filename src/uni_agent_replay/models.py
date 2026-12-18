@@ -22,9 +22,7 @@ def now_iso() -> str:
 
 def validate_run_id(run_id: str) -> str:
     if not RUN_ID_RE.fullmatch(run_id):
-        raise ValueError(
-            f"run id {run_id!r} must match {RUN_ID_RE.pattern} (URL-safe, no path separators)"
-        )
+        raise ValueError(f"run id {run_id!r} must match {RUN_ID_RE.pattern} (URL-safe, no path separators)")
     return run_id
 
 
@@ -82,7 +80,7 @@ class ExchangeRecord:
         return dataclasses.asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ExchangeRecord":
+    def from_dict(cls, data: dict[str, Any]) -> ExchangeRecord:
         return _from(cls, data)
 
 
@@ -101,7 +99,7 @@ class RunMeta:
         return dataclasses.asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "RunMeta":
+    def from_dict(cls, data: dict[str, Any]) -> RunMeta:
         return _from(cls, data)
 
 
@@ -127,7 +125,7 @@ class RunOutcome:
         return dataclasses.asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "RunOutcome":
+    def from_dict(cls, data: dict[str, Any]) -> RunOutcome:
         return _from(cls, data)
 
 
@@ -161,7 +159,7 @@ class Manifest:
     runs: list[RunSummary] = field(default_factory=list)
 
     @classmethod
-    def new(cls, recording_id: str, *, uni_agent_commit: str | None, plugin_version: str) -> "Manifest":
+    def new(cls, recording_id: str, *, uni_agent_commit: str | None, plugin_version: str) -> Manifest:
         return cls(
             schema_version=SCHEMA_VERSION,
             recording_id=recording_id,
@@ -177,7 +175,10 @@ class Manifest:
         return dataclasses.asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Manifest":
+    def from_dict(cls, data: dict[str, Any]) -> Manifest:
         manifest = _from(cls, data)
-        manifest.runs = [RunSummary(**{k: v for k, v in r.items() if k in {f.name for f in fields(RunSummary)}}) for r in manifest.runs]
+        manifest.runs = [
+            RunSummary(**{k: v for k, v in r.items() if k in {f.name for f in fields(RunSummary)}})
+            for r in manifest.runs
+        ]
         return manifest

@@ -83,7 +83,10 @@ def test_anthropic_tool_result_content_is_ignored() -> None:
         "system": "be brief",
         "messages": [
             {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {"cmd": "ls"}}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {"cmd": "ls"}}],
+            },
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "OUTPUT"}]},
         ],
     }
@@ -107,7 +110,7 @@ def test_responses_output_content_is_ignored() -> None:
         "instructions": "solve it",
         "input": [
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-            {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{\"cmd\":\"ls\"}"},
+            {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd":"ls"}'},
             {"type": "function_call_output", "call_id": "c1", "output": "OUTPUT"},
         ],
     }
@@ -123,6 +126,8 @@ def test_responses_output_content_is_ignored() -> None:
 
 def test_protocol_kinds_do_not_collide() -> None:
     chat = summarize_request("POST", "/chat/completions", _body([{"role": "user", "content": "hi"}]), CT)
-    anthropic = summarize_request("POST", "/messages", json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(), CT)
+    anthropic = summarize_request(
+        "POST", "/messages", json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(), CT
+    )
     responses = summarize_request("POST", "/responses", json.dumps({"model": "m", "input": "hi"}).encode(), CT)
     assert {chat.kind, anthropic.kind, responses.kind} == {"openai-chat-v1", "anthropic-v1", "responses-v1"}
