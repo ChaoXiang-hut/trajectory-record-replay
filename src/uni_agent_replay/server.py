@@ -47,6 +47,7 @@ _HOP_BY_HOP = frozenset(
 _REQUEST_HEADER_DROP = _HOP_BY_HOP | {"host", "content-length", "authorization", "cookie"}
 #: Response headers never forwarded back to the agent.
 _RESPONSE_HEADER_DROP = _HOP_BY_HOP | {"content-length"}
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 def _error(status: int, message: str, *, kind: str = "error") -> web.Response:
@@ -68,6 +69,15 @@ def _filter_headers(headers, drop: frozenset[str]) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in drop}
 
 
+def _require_token_when_exposed(host: str, token: str | None) -> None:
+    """A boundary without auth must not be reachable off-host."""
+    if token is None and host not in _LOOPBACK:
+        raise ValueError(
+            f"refusing to serve without a token on {host!r}: set --boundary-token "
+            "(UNI_REPLAY_BOUNDARY_TOKEN) or bind a loopback interface"
+        )
+
+
 class RecordBoundary:
     """Reverse proxy in front of a real model endpoint that tees exchanges.
 
@@ -83,11 +93,13 @@ class RecordBoundary:
         upstream_base: str,
         *,
         auth_token: str | None = None,
+        boundary_token: str | None = None,
         upstream_timeout: float = 600.0,
     ) -> None:
         self._writer = writer
         self._upstream_base = upstream_base.rstrip("/")
         self._auth_token = auth_token
+        self._token = boundary_token
         self._session: aiohttp.ClientSession | None = None
         self._timeout = aiohttp.ClientTimeout(total=upstream_timeout)
         self._stats: dict[str, dict[str, int]] = {}
@@ -98,6 +110,7 @@ class RecordBoundary:
         self._server.app.on_shutdown.append(self._on_shutdown)
 
     async def start(self, host: str = "127.0.0.1", port: int = 0) -> str:
+        _require_token_when_exposed(host, self._token)
         return await self._server.start(host, port)
 
     async def stop(self) -> None:
@@ -114,7 +127,16 @@ class RecordBoundary:
         return web.json_response({"mode": "record", "ready": True})
 
     async def _stats_handler(self, _request: web.Request) -> web.Response:
+        if unauthorized := self._unauthorized(_request):
+            return unauthorized
         return web.json_response(self.stats())
+
+    def _unauthorized(self, request: web.Request) -> web.Response | None:
+        if self._token is None:
+            return None
+        if request.headers.get("Authorization") == f"Bearer {self._token}":
+            return None
+        return _error(401, "missing or invalid bearer token", kind="unauthorized")
 
     async def _client(self) -> aiohttp.ClientSession:
         # auto_decompress=False keeps the upstream bytes (and Content-Encoding)
@@ -142,6 +164,8 @@ class RecordBoundary:
             logger.exception("run %s: failed to persist exchange %d", run_id, record.index)
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
+        if unauthorized := self._unauthorized(request):
+            return unauthorized
         run_id = request.match_info["run_id"]
         path = _full_path(request, request.match_info.get("tail") or "")
         try:
@@ -264,7 +288,7 @@ class ReplayBoundary:
     also gives every replica its own match state.
     """
 
-    def __init__(self, recording: Recording, *, run_map: Mapping[str, str]):
+    def __init__(self, recording: Recording, *, run_map: Mapping[str, str], boundary_token: str | None = None):
         self._recording = recording
         self._run_map = dict(run_map)
         self._recording_run_ids = set(recording.run_ids())
@@ -275,6 +299,7 @@ class ReplayBoundary:
         }
         self._miss_counts: dict[str, int] = {}
         self._miss_examples: dict[str, list[dict[str, Any]]] = {}
+        self._token = boundary_token
         self._server = AppServer(web.Application(client_max_size=_MAX_BODY_BYTES))
         self._server.app.router.add_get("/healthz", self._health)
         self._server.app.router.add_get("/stats", self._stats_handler)
@@ -283,6 +308,7 @@ class ReplayBoundary:
         )
 
     async def start(self, host: str = "127.0.0.1", port: int = 0) -> str:
+        _require_token_when_exposed(host, self._token)
         return await self._server.start(host, port)
 
     async def stop(self) -> None:
@@ -307,7 +333,16 @@ class ReplayBoundary:
         return web.json_response({"mode": "replay", "ready": True, "recording": self._recording.recording_id})
 
     async def _stats_handler(self, _request: web.Request) -> web.Response:
+        if unauthorized := self._unauthorized(_request):
+            return unauthorized
         return web.json_response(self.stats())
+
+    def _unauthorized(self, request: web.Request) -> web.Response | None:
+        if self._token is None:
+            return None
+        if request.headers.get("Authorization") == f"Bearer {self._token}":
+            return None
+        return _error(401, "missing or invalid bearer token", kind="unauthorized")
 
     def _run_state(self, run_id: str) -> ReplayRunState | None:
         # No awaits inside: single-loop execution makes this atomic.
@@ -328,6 +363,8 @@ class ReplayBoundary:
             examples.append({"path": path, "kind": summary.kind, "digest": summary.digest[:16], "message": message})
 
     async def _handle(self, request: web.Request) -> web.Response:
+        if unauthorized := self._unauthorized(request):
+            return unauthorized
         recording_id = request.match_info["recording_id"]
         run_id = request.match_info["run_id"]
         path = _full_path(request, request.match_info.get("tail") or "")

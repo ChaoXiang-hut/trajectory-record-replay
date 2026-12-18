@@ -35,9 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--concurrency", type=int, default=1)
     record.add_argument("--upstream-timeout", type=float, default=600.0)
     record.add_argument(
-        "--auth-token",
-        default=os.environ.get("UNI_REPLAY_UPSTREAM_TOKEN"),
-        help="bearer token for the real upstream (env UNI_REPLAY_UPSTREAM_TOKEN); never stored on disk",
+        "--boundary-token",
+        default=os.environ.get("UNI_REPLAY_BOUNDARY_TOKEN"),
+        help="shared bearer token agents use against the boundary (env UNI_REPLAY_BOUNDARY_TOKEN); "
+        "required when binding a non-loopback interface",
     )
 
     replay = sub.add_parser("replay", help="replay a recording with no model at all")
@@ -50,6 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--port", type=int, default=0)
     replay.add_argument("--concurrency", type=int, default=1)
     replay.add_argument("--timeout", type=float, default=1800.0)
+    replay.add_argument(
+        "--boundary-token",
+        default=os.environ.get("UNI_REPLAY_BOUNDARY_TOKEN"),
+        help="shared bearer token agents use against the boundary (env UNI_REPLAY_BOUNDARY_TOKEN)",
+    )
     replay.add_argument("--no-verify", action="store_true", help="skip blob hash verification on load")
     replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
 
@@ -156,7 +162,8 @@ async def _cmd_record(args: argparse.Namespace) -> int:
         specs,
         writer=writer,
         upstream_base=args.upstream,
-        auth_token=args.auth_token,
+        auth_token=os.environ.get("UNI_REPLAY_UPSTREAM_TOKEN"),
+        boundary_token=args.boundary_token,
         host=args.host,
         port=args.port,
         log_root=args.log_root,
@@ -219,6 +226,7 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         log_root=args.log_root,
         concurrency=args.concurrency,
         timeout_s=args.timeout,
+        boundary_token=args.boundary_token,
     )
 
     report: dict[str, Any] = {"recording_id": recording.recording_id, "runs": [], "passed": True}

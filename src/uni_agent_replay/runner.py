@@ -67,14 +67,16 @@ def uni_agent_commit() -> str | None:
     return None
 
 
-async def run_spec(spec: RunSpec, *, base_url: str, log_root: Path | None) -> RunOutcome:
+async def run_spec(
+    spec: RunSpec, *, base_url: str, log_root: Path | None, api_key: str = API_KEY_PLACEHOLDER
+) -> RunOutcome:
     """Resolve and run one task against ``base_url``; never raises."""
     # Imported lazily so the module stays importable (and testable) without
     # a uni-agent checkout; only actually running a task needs the framework.
     from uni_agent.logging import sample_logging
     from uni_agent.tasks import TaskConfigResolver, get_task
 
-    runtime_model: dict[str, Any] = {"base_url": base_url, "api_key": API_KEY_PLACEHOLDER}
+    runtime_model: dict[str, Any] = {"base_url": base_url, "api_key": api_key}
     if spec.model_name:
         runtime_model["model_name"] = spec.model_name
 
@@ -130,6 +132,7 @@ async def record_runs(
     writer: RecordingWriter,
     upstream_base: str,
     auth_token: str | None = None,
+    boundary_token: str | None = None,
     host: str = "127.0.0.1",
     port: int = 0,
     log_root: Path | None = None,
@@ -138,7 +141,13 @@ async def record_runs(
     run_notes: Mapping[str, Any] | None = None,
 ) -> list[RunOutcome]:
     """Run specs against a real upstream, recording every model exchange."""
-    boundary = RecordBoundary(writer, upstream_base, auth_token=auth_token, upstream_timeout=upstream_timeout)
+    boundary = RecordBoundary(
+        writer,
+        upstream_base,
+        auth_token=auth_token,
+        boundary_token=boundary_token,
+        upstream_timeout=upstream_timeout,
+    )
     base = await boundary.start(host, port)
     semaphore = asyncio.Semaphore(max(1, concurrency))
     notes = dict(run_notes or {})
@@ -155,7 +164,12 @@ async def record_runs(
                     notes=notes,
                 )
             )
-            outcome = await run_spec(spec, base_url=f"{base}/rec/{spec.run_id}/v1", log_root=log_root)
+            outcome = await run_spec(
+                spec,
+                base_url=f"{base}/rec/{spec.run_id}/v1",
+                log_root=log_root,
+                api_key=boundary_token or API_KEY_PLACEHOLDER,
+            )
             stats = boundary.stats().get(spec.run_id, {})
             outcome.exchange_count = stats.get("exchanges", 0)
             outcome.boundary_stats = dict(stats)
@@ -178,6 +192,7 @@ async def replay_runs(
     log_root: Path | None = None,
     concurrency: int = 1,
     timeout_s: float | None = None,
+    boundary_token: str | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
     """Replay recorded runs with the model replaced by the recording.
 
@@ -206,14 +221,16 @@ async def replay_runs(
     if not specs:
         raise ValueError("no runs selected for replay")
 
-    boundary = ReplayBoundary(recording, run_map=run_map)
+    boundary = ReplayBoundary(recording, run_map=run_map, boundary_token=boundary_token)
     base = await boundary.start(host, port)
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _run_one(spec: RunSpec) -> RunOutcome:
         async with semaphore:
             url = f"{base}/rep/{recording.recording_id}/{spec.run_id}/v1"
-            outcome = await run_spec(spec, base_url=url, log_root=log_root)
+            outcome = await run_spec(
+                spec, base_url=url, log_root=log_root, api_key=boundary_token or API_KEY_PLACEHOLDER
+            )
             stats = boundary.stats().get(spec.run_id, {})
             outcome.exchange_count = stats.get("matched", 0)
             outcome.boundary_stats = dict(stats)

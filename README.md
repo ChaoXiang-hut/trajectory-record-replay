@@ -60,7 +60,8 @@ Job format: an object with `model_name`, optional `timeout_s`, optional
 `uni_agent_replay.smoke`), and a `runs` list. Each run has a `run_id` and a
 model-free `task` config (the same shape a dataset sample carries). The
 per-run model URL is injected at resolve time; the upstream auth token is
-passed via `--auth-token` / `UNI_REPLAY_UPSTREAM_TOKEN` and never stored.
+read from `UNI_REPLAY_UPSTREAM_TOKEN` (env only — never on the command
+line, never stored).
 
 ## Replay
 
@@ -84,6 +85,18 @@ run ids, distinct match states) for later stress work.
   immutable recording.
 - A recording only loads when its manifest is complete (every exchange
   finished); crash-truncated recordings fail loudly.
+
+## Security
+
+- Two separate secrets, both env-only: `UNI_REPLAY_UPSTREAM_TOKEN` (boundary →
+  real model, injected upstream, never stored) and `UNI_REPLAY_BOUNDARY_TOKEN`
+  (agent → boundary, sent as the agent api key and verified on every data
+  route and on `/stats`).
+- The boundary refuses to start without a token on a non-loopback interface.
+  Without it, anyone reaching `--host 0.0.0.0` could drain your model budget
+  through `/rec/...` or read whole conversations through `/rep/...`.
+- Recordings contain full prompts, source snippets and tool output; treat the
+  recordings directory as sensitive (e.g. `chmod 700`) and never commit it.
 
 ## Phase-1 scope
 
