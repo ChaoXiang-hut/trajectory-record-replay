@@ -33,6 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--host", default="127.0.0.1")
     record.add_argument("--port", type=int, default=0)
     record.add_argument("--concurrency", type=int, default=1)
+    record.add_argument(
+        "--agent-host",
+        default=None,
+        help="hostname agents use to reach the boundary, e.g. host.docker.internal for in-sandbox "
+        "agents (binds the boundary on 0.0.0.0, injects the docker host-gateway route)",
+    )
     record.add_argument("--upstream-timeout", type=float, default=600.0)
     record.add_argument(
         "--boundary-token",
@@ -50,6 +56,11 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--host", default="127.0.0.1")
     replay.add_argument("--port", type=int, default=0)
     replay.add_argument("--concurrency", type=int, default=1)
+    replay.add_argument(
+        "--agent-host",
+        default=None,
+        help="hostname agents use to reach the boundary, e.g. host.docker.internal for in-sandbox agents",
+    )
     replay.add_argument("--timeout", type=float, default=1800.0)
     replay.add_argument(
         "--boundary-token",
@@ -170,6 +181,7 @@ async def _cmd_record(args: argparse.Namespace) -> int:
         concurrency=args.concurrency,
         upstream_timeout=args.upstream_timeout,
         run_notes={"imports": job["imports"]},
+        agent_host=args.agent_host,
     )
     manifest_path = writer.finalize({outcome.run_id: outcome for outcome in outcomes})
 
@@ -227,6 +239,7 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         concurrency=args.concurrency,
         timeout_s=args.timeout,
         boundary_token=args.boundary_token,
+        agent_host=args.agent_host,
     )
 
     report: dict[str, Any] = {"recording_id": recording.recording_id, "runs": [], "passed": True}

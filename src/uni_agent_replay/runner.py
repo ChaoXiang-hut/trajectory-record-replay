@@ -9,6 +9,7 @@ way ``examples/inference/parallel_infer_api.py`` does, and records outcomes.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import subprocess
@@ -27,6 +28,38 @@ logger = logging.getLogger(__name__)
 #: Placeholder sent by agents to the boundary; the real upstream token lives
 #: only in the record process memory and is injected when forwarding upstream.
 API_KEY_PLACEHOLDER = "replay-boundary"
+
+
+def _agent_base_url(boundary_base: str, agent_host: str | None) -> str:
+    """Rewrite the boundary URL to the hostname agents reach it by."""
+    if agent_host is None:
+        return boundary_base
+    scheme, _, rest = boundary_base.partition("://")
+    port = rest.rpartition(":")[2]
+    return f"http://{agent_host}:{port}"
+
+
+def inject_docker_host_gateway(task_config: dict[str, Any], agent_host: str | None) -> dict[str, Any]:
+    """Make the boundary reachable from inside a Docker sandbox.
+
+    When agents run inside the sandbox and reach the boundary via
+    ``host.docker.internal``, the container needs the host-gateway route;
+    uni-agent's public ``DockerSandbox.run_args`` accepts it, so the flag is
+    injected without touching uni-agent. The input config is never mutated
+    (stored recording configs must stay identical between record and replay).
+    """
+    if agent_host != "host.docker.internal":
+        return task_config
+    sandbox = task_config.get("sandbox")
+    if not isinstance(sandbox, dict) or sandbox.get("provider") != "docker":
+        return task_config
+    config = json.loads(json.dumps(task_config))
+    kwargs = config["sandbox"].setdefault("sandbox_kwargs", {})
+    run_args = kwargs.setdefault("run_args", [])
+    flag = "--add-host=host.docker.internal:host-gateway"
+    if flag not in run_args:
+        run_args.append(flag)
+    return config
 
 
 @dataclass
@@ -139,6 +172,7 @@ async def record_runs(
     concurrency: int = 1,
     upstream_timeout: float = 600.0,
     run_notes: Mapping[str, Any] | None = None,
+    agent_host: str | None = None,
 ) -> list[RunOutcome]:
     """Run specs against a real upstream, recording every model exchange."""
     boundary = RecordBoundary(
@@ -149,6 +183,7 @@ async def record_runs(
         upstream_timeout=upstream_timeout,
     )
     base = await boundary.start(host, port)
+    agent_base = _agent_base_url(base, agent_host)
     semaphore = asyncio.Semaphore(max(1, concurrency))
     notes = dict(run_notes or {})
 
@@ -164,9 +199,12 @@ async def record_runs(
                     notes=notes,
                 )
             )
+            effective = dataclasses.replace(
+                spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host)
+            )
             outcome = await run_spec(
-                spec,
-                base_url=f"{base}/rec/{spec.run_id}/v1",
+                effective,
+                base_url=f"{agent_base}/rec/{spec.run_id}/v1",
                 log_root=log_root,
                 api_key=boundary_token or API_KEY_PLACEHOLDER,
             )
@@ -193,6 +231,7 @@ async def replay_runs(
     concurrency: int = 1,
     timeout_s: float | None = None,
     boundary_token: str | None = None,
+    agent_host: str | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
     """Replay recorded runs with the model replaced by the recording.
 
@@ -223,13 +262,17 @@ async def replay_runs(
 
     boundary = ReplayBoundary(recording, run_map=run_map, boundary_token=boundary_token)
     base = await boundary.start(host, port)
+    agent_base = _agent_base_url(base, agent_host)
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _run_one(spec: RunSpec) -> RunOutcome:
         async with semaphore:
-            url = f"{base}/rep/{recording.recording_id}/{spec.run_id}/v1"
+            url = f"{agent_base}/rep/{recording.recording_id}/{spec.run_id}/v1"
+            effective = dataclasses.replace(
+                spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host)
+            )
             outcome = await run_spec(
-                spec, base_url=url, log_root=log_root, api_key=boundary_token or API_KEY_PLACEHOLDER
+                effective, base_url=url, log_root=log_root, api_key=boundary_token or API_KEY_PLACEHOLDER
             )
             stats = boundary.stats().get(spec.run_id, {})
             outcome.exchange_count = stats.get("matched", 0)

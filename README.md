@@ -102,8 +102,12 @@ run ids, distinct match states) for later stress work.
 
 - OpenAI Chat Completions is the only protocol-aware summarizer; other
   bodies fall back to an opaque digest and fail closed if bytes differ.
-- Host-side agents (ReAct, mem_agent, ...) work as-is; in-sandbox agents
-  (Claude Code, Codex, DSH) additionally need a boundary URL reachable from
-  the sandbox (`--host 0.0.0.0` + host-gateway routing) — next phase.
+  (Updated: Chat Completions, Anthropic Messages and OpenAI Responses all
+  have protocol-aware summarizers now; unknown bodies stay opaque.)
+- Host-side agents (ReAct, mem_agent, ...) work as-is. In-sandbox agents
+  (Claude Code, Codex, DSH) run with `--host 0.0.0.0 --boundary-token ...`
+  `--agent-host host.docker.internal`: the runner rewrites the agent-facing
+  URL and injects the docker host-gateway route into the sandbox config
+  automatically. Other providers need a tunnel or a reachable address.
 - One process hosts the boundary and the runner together; scaling the data
   plane out is a later step.
