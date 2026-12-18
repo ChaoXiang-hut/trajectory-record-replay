@@ -49,22 +49,37 @@ _OUTCOME_FILE = "outcome.json"
 _MANIFEST_FILE = "manifest.json"
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, *, sync: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            if sync:
+                fh.flush()
+                os.fsync(fh.fileno())
         os.replace(tmp, path)
+        if sync:
+            _fsync_dir(path.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
 
 
-def _atomic_write_json(path: Path, value: Any) -> None:
+def _atomic_write_json(path: Path, value: Any, *, sync: bool = False) -> None:
     text = json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n"
-    _atomic_write_bytes(path, text.encode("utf-8"))
+    _atomic_write_bytes(path, text.encode("utf-8"), sync=sync)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Persist renames/creations in ``path`` (best effort; not every filesystem allows it)."""
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _read_json(path: Path) -> Any:
@@ -88,6 +103,7 @@ class RunWriter:
         _atomic_write_json(run_dir / _RUN_FILE, meta.as_dict())
         self._meta = meta
         self._lock = asyncio.Lock()
+        self._commit_lock = asyncio.Lock()
         self._next_index = 0
         self._records: list[ExchangeRecord] = []
         self._poisoned = False
@@ -104,6 +120,7 @@ class RunWriter:
     def promote_response(self, index: int) -> None:
         """Move a fully received response into place (atomic publish)."""
         os.replace(self.response_part_path(index), self.blobs_dir / f"resp-{index:06d}.bin")
+        _fsync_dir(self.blobs_dir)
 
     def discard_response(self, index: int) -> None:
         with contextlib.suppress(OSError):
@@ -130,7 +147,7 @@ class RunWriter:
         chunks_blob = self.blobs_dir / f"resp-{record.index:06d}.chunks.json"
         payload = [c.as_dict() for c in chunks] if chunks else None
         line = json.dumps(record.as_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
-        async with self._lock:
+        async with self._commit_lock:  # separate from the index lock: a slow fsync never blocks new arrivals
             await asyncio.to_thread(
                 _write_exchange_files, req_blob, chunks_blob, request_body, payload, line,
                 self.run_dir / _EXCHANGES_FILE,
@@ -170,9 +187,11 @@ def _write_exchange_files(
     line: str,
     exchanges_path: Path,
 ) -> None:
-    _atomic_write_bytes(req_blob, request_body)
+    # fsync blobs before the JSONL line lands: the "line implies blobs" order
+    # must survive power loss, not just process death.
+    _atomic_write_bytes(req_blob, request_body, sync=True)
     if chunks_payload:
-        _atomic_write_json(chunks_blob, chunks_payload)
+        _atomic_write_json(chunks_blob, chunks_payload, sync=True)
     with open(exchanges_path, "a", encoding="utf-8") as fh:
         fh.write(line)
         fh.flush()
@@ -241,12 +260,19 @@ class Recording:
         exchanges: dict[str, list[LoadedExchange]],
         metas: dict[str, RunMeta],
         outcomes: dict[str, RunOutcome],
+        verified: bool = True,
     ):
         self.root = root
         self.manifest = manifest
         self._exchanges = exchanges
         self._metas = metas
         self._outcomes = outcomes
+        self._verified = verified
+
+    @property
+    def verified(self) -> bool:
+        """Whether blob hashes were checked at load time (replay may skip re-hashing)."""
+        return self._verified
 
     @property
     def recording_id(self) -> str:
@@ -278,6 +304,7 @@ class Recording:
 
     @classmethod
     def load(cls, root: Path, recording_id: str, *, verify: bool = True) -> "Recording":
+        validate_run_id(recording_id)  # also guards Path(root) / recording_id against traversal
         base = Path(root) / recording_id
         manifest = Manifest.from_dict(_read_json(base / _MANIFEST_FILE))
         if manifest.schema_version != SCHEMA_VERSION:
@@ -308,23 +335,23 @@ class Recording:
                 raise ValueError(f"run {run_id}: exchange indices are not contiguous")
             loaded = [LoadedExchange(record=r, run_dir=run_dir) for r in records]
             for exchange in loaded:
-                _verify_blobs(exchange, verify=verify)
+                _verify_blobs(run_id, exchange, verify=verify)
             exchanges[run_id] = loaded
             metas[run_id] = RunMeta.from_dict(_read_json(run_dir / _RUN_FILE))
             outcome_path = run_dir / _OUTCOME_FILE
             if outcome_path.exists():
                 outcomes[run_id] = RunOutcome.from_dict(_read_json(outcome_path))
-        return cls(root=Path(root), manifest=manifest, exchanges=exchanges, metas=metas, outcomes=outcomes)
+        return cls(root=Path(root), manifest=manifest, exchanges=exchanges, metas=metas, outcomes=outcomes, verified=verify)
 
 
-def _verify_blobs(exchange: LoadedExchange, *, verify: bool) -> None:
+def _verify_blobs(run_id: str, exchange: LoadedExchange, *, verify: bool) -> None:
     record = exchange.record
     for label, path, expected_bytes, expected_sha in (
         ("request", exchange.request_blob, record.request_bytes, record.request_sha256),
         ("response", exchange.response_blob, record.response_bytes, record.response_sha256),
     ):
         if not path.exists():
-            raise ValueError(f"run {record.index}: missing {label} blob {path}")
+            raise ValueError(f"run {run_id}: exchange {record.index}: missing {label} blob {path}")
         actual_bytes = path.stat().st_size
         if actual_bytes != expected_bytes:
             raise ValueError(

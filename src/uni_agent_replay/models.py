@@ -31,7 +31,10 @@ def validate_run_id(run_id: str) -> str:
 def _from(cls, data: dict[str, Any]):
     """Build a dataclass from a dict, ignoring unknown keys."""
     names = {f.name for f in fields(cls)}
-    return cls(**{k: v for k, v in data.items() if k in names})
+    try:
+        return cls(**{k: v for k, v in data.items() if k in names})
+    except TypeError as exc:
+        raise ValueError(f"cannot rebuild {cls.__name__} from its stored record: {exc}") from exc
 
 
 @dataclass

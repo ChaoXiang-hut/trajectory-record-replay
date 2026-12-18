@@ -148,7 +148,10 @@ async def _cmd_record(args: argparse.Namespace) -> int:
     ]
     recording_id = args.recording_id or datetime.now().strftime("rec-%Y%m%d-%H%M%S")
     manifest = Manifest.new(recording_id, uni_agent_commit=runner.uni_agent_commit(), plugin_version=__version__)
-    writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
+    try:
+        writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
+    except FileExistsError as exc:
+        raise SystemExit(f"ERROR: {exc}; use a different --recording-id or remove the old directory")
     outcomes = await runner.record_runs(
         specs,
         writer=writer,
@@ -201,7 +204,9 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
     from . import runner
     from .store import Recording
 
-    recording = Recording.load(args.recordings_dir, args.recording_id, verify=not args.no_verify)
+    recording = await asyncio.to_thread(
+        Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify
+    )
     for run_id in recording.run_ids():
         _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
 

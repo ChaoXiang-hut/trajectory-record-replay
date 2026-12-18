@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import time
 from typing import Any, Mapping
 
@@ -152,7 +153,7 @@ class RecordBoundary:
         started = time.time()
         index = await run_writer.next_index()
         content_type = request.headers.get("Content-Type")
-        summary = summarize_request(request.method, path, body, content_type)
+        summary = await asyncio.to_thread(summarize_request, request.method, path, body, content_type)
         record = ExchangeRecord(
             index=index,
             method=request.method,
@@ -205,6 +206,8 @@ class RecordBoundary:
                         tail.extend(chunk)
                         del tail[:-_SSE_TAIL_WINDOW]
                         await response.write(chunk)
+                    part.flush()
+                    os.fsync(part.fileno())  # the JSONL line must never outlive the blob
                 await response.write_eof()
                 record.upstream_done_at = time.time()
             # Completion bookkeeping lives inside the try so the finally below
@@ -335,7 +338,9 @@ class ReplayBoundary:
             return _error(404, f"unknown run {run_id!r} in recording {recording_id!r}", kind="unknown_run")
 
         body = await request.read()
-        summary = summarize_request(request.method, path, body, request.headers.get("Content-Type"))
+        summary = await asyncio.to_thread(
+            summarize_request, request.method, path, body, request.headers.get("Content-Type")
+        )
         try:
             record = state.match(summary)
         except ReplayMiss as exc:
@@ -343,7 +348,11 @@ class ReplayBoundary:
             return _error(409, f"replay miss: {exc}", kind="replay_miss")
 
         blob = await asyncio.to_thread(self._recording.read_response, self._run_map[run_id], record.index)
-        if len(blob) != record.response_bytes or sha256_bytes(blob) != record.response_sha256:
+        # Load-time verification already hashed every blob; only re-hash when
+        # the recording was loaded with --no-verify.
+        if len(blob) != record.response_bytes or (
+            not self._recording.verified and sha256_bytes(blob) != record.response_sha256
+        ):
             return _error(
                 500,
                 f"response blob of exchange {record.index} failed the integrity check",
