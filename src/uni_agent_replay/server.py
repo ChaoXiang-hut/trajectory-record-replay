@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 #: Long transcripts make large bodies; refuse the 1 MiB aiohttp default.
 _MAX_BODY_BYTES = 512 * 1024 * 1024
 _RESPONSE_HEADER_ALLOWLIST = ("content-type", "content-encoding")
+_SSE_TAIL_WINDOW = 64
 
 
 def _error(status: int, message: str, *, kind: str = "error") -> web.Response:
@@ -40,6 +41,10 @@ def _full_path(request: web.Request, tail: str) -> str:
     if request.query_string:
         path += "?" + request.query_string
     return path
+
+
+def _is_sse(content_type: str | None) -> bool:
+    return (content_type or "").split(";", 1)[0].strip().lower() == "text/event-stream"
 
 
 class RecordBoundary:
@@ -161,6 +166,7 @@ class RecordBoundary:
         chunks: list[ChunkRecord] = []
         hasher = hashlib.sha256()
         total = 0
+        tail = bytearray()  # last bytes seen, to verify SSE termination
         try:
             async with client.request(request.method, self._upstream_base + path, data=body, headers=headers) as upstream:
                 record.upstream_started_at = time.time()
@@ -178,9 +184,29 @@ class RecordBoundary:
                         hasher.update(chunk)
                         chunks.append(ChunkRecord(offset=total, length=len(chunk), mono_ns=time.monotonic_ns()))
                         total += len(chunk)
+                        tail.extend(chunk)
+                        del tail[:-_SSE_TAIL_WINDOW]
                         await response.write(chunk)
                 await response.write_eof()
                 record.upstream_done_at = time.time()
+            # Completion bookkeeping lives inside the try so the finally below
+            # observes the final flags (and never discards a healthy .part).
+            record.response_bytes = total
+            record.response_sha256 = hasher.hexdigest()
+            record.chunk_count = len(chunks)
+            # A close-delimited SSE stream that ends without the terminal
+            # [DONE] sentinel is indistinguishable from a truncated one at the
+            # transport layer; treat it as incomplete so it can never be
+            # replayed as if it were whole. OpenAI-compatible streams send it.
+            if _is_sse(record.response_content_type) and not bytes(tail).rstrip().endswith(b"[DONE]"):
+                record.error = "sse response did not terminate with [DONE]; stream may be truncated"
+                logger.warning("run %s exchange %d: %s", run_id, index, record.error)
+            else:
+                record.complete = True
+            run_writer.promote_response(index)
+            await run_writer.commit_exchange(record, body, chunks)
+            self._note(run_id, record.complete)
+            return response
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             record.error = f"upstream {type(exc).__name__}: {exc}"
             await self._commit_incomplete(run_id, run_writer, record, body, chunks)
@@ -207,15 +233,6 @@ class RecordBoundary:
         finally:
             if not record.complete:
                 run_writer.discard_response(index)  # idempotent; cleans the .part on any failed path
-
-        record.response_bytes = total
-        record.response_sha256 = hasher.hexdigest()
-        record.chunk_count = len(chunks)
-        record.complete = True
-        run_writer.promote_response(index)
-        await run_writer.commit_exchange(record, body, chunks)
-        self._note(run_id, True)
-        return response
 
 
 class ReplayBoundary:
