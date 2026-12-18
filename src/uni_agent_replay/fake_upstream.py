@@ -56,7 +56,9 @@ class FakeUpstream(AppServer):
 
     Each turn entry is ``{"kind": "json", "body": {...}}`` (a full completion
     body) or ``{"kind": "sse", "body": bytes}`` (a raw SSE stream); both accept
-    an optional ``"status"`` to script error responses. The turn index is
+    an optional ``"status"`` to script error responses and ``"headers"`` for
+    response headers. ``{"kind": "echo"}`` returns the received request
+    headers as the body (used by forwarding tests). The turn index is
     ``max(0, (len(messages) - 1) // 2)`` and clamped to the script.
     """
 
@@ -74,6 +76,8 @@ class FakeUpstream(AppServer):
         messages = body.get("messages") or []
         turn = max(0, (len(messages) - 1) // 2)
         entry = self._turns[min(turn, len(self._turns) - 1)] if self._turns else {"kind": "json", "body": chat_response()}
+        if entry["kind"] == "echo":
+            return web.json_response({"headers": dict(request.headers)}, headers=entry.get("headers"))
         if entry["kind"] == "sse":
             return web.Response(body=entry["body"], content_type="text/event-stream", status=entry.get("status", 200))
-        return web.json_response(entry["body"], status=entry.get("status", 200))
+        return web.json_response(entry["body"], status=entry.get("status", 200), headers=entry.get("headers"))

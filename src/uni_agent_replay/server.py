@@ -28,8 +28,24 @@ logger = logging.getLogger(__name__)
 
 #: Long transcripts make large bodies; refuse the 1 MiB aiohttp default.
 _MAX_BODY_BYTES = 512 * 1024 * 1024
-_RESPONSE_HEADER_ALLOWLIST = ("content-type", "content-encoding")
 _SSE_TAIL_WINDOW = 64
+_HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+#: Request headers never forwarded upstream: hop-by-hop, per-hop framing,
+#: and credentials (the real token is injected from process memory instead).
+_REQUEST_HEADER_DROP = _HOP_BY_HOP | {"host", "content-length", "authorization", "cookie"}
+#: Response headers never forwarded back to the agent.
+_RESPONSE_HEADER_DROP = _HOP_BY_HOP | {"content-length"}
 
 
 def _error(status: int, message: str, *, kind: str = "error") -> web.Response:
@@ -45,6 +61,10 @@ def _full_path(request: web.Request, tail: str) -> str:
 
 def _is_sse(content_type: str | None) -> bool:
     return (content_type or "").split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def _filter_headers(headers, drop: frozenset[str]) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() not in drop}
 
 
 class RecordBoundary:
@@ -155,9 +175,7 @@ class RecordBoundary:
         )
 
         client = await self._client()
-        headers: dict[str, str] = {}
-        if content_type:
-            headers["Content-Type"] = content_type
+        headers = _filter_headers(request.headers, _REQUEST_HEADER_DROP)
         if self._auth_token:
             headers["Authorization"] = f"Bearer {self._auth_token}"
         elif authorization := request.headers.get("Authorization"):
@@ -175,9 +193,7 @@ class RecordBoundary:
                 record.response_status = upstream.status
                 record.response_content_type = upstream.headers.get("Content-Type")
                 record.response_content_encoding = upstream.headers.get("Content-Encoding")
-                out_headers = {
-                    k: v for k, v in upstream.headers.items() if k.lower() in _RESPONSE_HEADER_ALLOWLIST
-                }
+                out_headers = _filter_headers(upstream.headers, _RESPONSE_HEADER_DROP)
                 response = web.StreamResponse(status=upstream.status, headers=out_headers)
                 await response.prepare(request)
                 with open(part_path, "wb") as part:
