@@ -174,7 +174,14 @@ async def record_runs(
     run_notes: Mapping[str, Any] | None = None,
     agent_host: str | None = None,
 ) -> list[RunOutcome]:
-    """Run specs against a real upstream, recording every model exchange."""
+    """Run specs against a real upstream, recording every model exchange.
+
+    An agent finishes as soon as it reads its last response, while the
+    boundary handler is still persisting that exchange (promote/fsync/JSONL/
+    stats). Boundary stats are therefore only read — and outcomes written —
+    after the boundary has drained (stop waits for in-flight handlers), or
+    the last exchange would be undercounted.
+    """
     boundary = RecordBoundary(
         writer,
         upstream_base,
@@ -200,22 +207,27 @@ async def record_runs(
                 )
             )
             effective = dataclasses.replace(spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host))
-            outcome = await run_spec(
+            return await run_spec(
                 effective,
                 base_url=f"{agent_base}/rec/{spec.run_id}/v1",
                 log_root=log_root,
                 api_key=boundary_token or API_KEY_PLACEHOLDER,
             )
-            stats = boundary.stats().get(spec.run_id, {})
-            outcome.exchange_count = stats.get("exchanges", 0)
-            outcome.boundary_stats = dict(stats)
-            writer.run(spec.run_id).write_outcome(outcome)
-            return outcome
 
+    specs = list(specs)
     try:
-        return await _gather(list(specs), _run_one)
+        outcomes = await _gather(specs, _run_one)
     finally:
+        # Graceful shutdown drains in-flight handlers: their post-response
+        # persistence and stats are guaranteed done once stop() returns.
         await boundary.stop()
+
+    for spec, outcome in zip(specs, outcomes, strict=True):
+        stats = boundary.stats().get(spec.run_id, {})
+        outcome.exchange_count = stats.get("exchanges", 0)
+        outcome.boundary_stats = dict(stats)
+        writer.run(spec.run_id).write_outcome(outcome)
+    return outcomes
 
 
 async def replay_runs(
