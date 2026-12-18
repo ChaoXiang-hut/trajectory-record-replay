@@ -13,13 +13,10 @@ import json
 import logging
 import subprocess
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from uni_agent.logging import sample_logging
-from uni_agent.tasks import TaskConfigResolver, get_task
 
 from .models import RunMeta, RunOutcome, now_iso
 from .server import RecordBoundary, ReplayBoundary
@@ -72,6 +69,11 @@ def uni_agent_commit() -> str | None:
 
 async def run_spec(spec: RunSpec, *, base_url: str, log_root: Path | None) -> RunOutcome:
     """Resolve and run one task against ``base_url``; never raises."""
+    # Imported lazily so the module stays importable (and testable) without
+    # a uni-agent checkout; only actually running a task needs the framework.
+    from uni_agent.logging import sample_logging
+    from uni_agent.tasks import TaskConfigResolver, get_task
+
     runtime_model: dict[str, Any] = {"base_url": base_url, "api_key": API_KEY_PLACEHOLDER}
     if spec.model_name:
         runtime_model["model_name"] = spec.model_name
@@ -184,22 +186,23 @@ async def replay_runs(
     replay-run-id -> recorded-run-id mapping used.
     """
     selected = list(run_ids) if run_ids is not None else recording.run_ids()
-    replicas = max(1, replicas)
-    run_map: dict[str, str] = {}
+    unknown = [run_id for run_id in selected if run_id not in recording.run_ids()]
+    if unknown:
+        raise ValueError(
+            f"unknown recorded run id(s) {unknown}; available: {recording.run_ids()}"
+        )
+    run_map = build_replay_run_map(selected, replicas)
     specs: list[RunSpec] = []
-    for recorded_id in selected:
+    for replay_id, recorded_id in run_map.items():
         meta = recording.run_meta(recorded_id)
-        for k in range(replicas):
-            replay_id = recorded_id if replicas == 1 else f"{recorded_id}-r{k + 1}"
-            run_map[replay_id] = recorded_id
-            specs.append(
-                RunSpec(
-                    run_id=replay_id,
-                    task_config=meta.task_config,
-                    model_name=meta.model_name,
-                    timeout_s=timeout_s,
-                )
+        specs.append(
+            RunSpec(
+                run_id=replay_id,
+                task_config=meta.task_config,
+                model_name=meta.model_name,
+                timeout_s=timeout_s,
             )
+        )
     if not specs:
         raise ValueError("no runs selected for replay")
 
@@ -221,6 +224,30 @@ async def replay_runs(
         return outcomes, run_map
     finally:
         await boundary.stop()
+
+
+def build_replay_run_map(selected: Sequence[str], replicas: int) -> dict[str, str]:
+    """Map each replay run id to its recorded run id, refusing collisions.
+
+    Duplicate selections would silently share one match state on the replay
+    boundary and eat each other's exchanges; fail loudly instead. (With
+    replicas > 1 every run is suffixed uniformly, so synthetic ids cannot
+    shadow selected ones; the collision check is kept as defence in depth.)
+    """
+    if replicas < 1:
+        raise ValueError("replicas must be at least 1")
+    run_map: dict[str, str] = {}
+    for recorded_id in selected:
+        for k in range(1, replicas + 1):
+            replay_id = recorded_id if replicas == 1 else f"{recorded_id}-r{k}"
+            if replay_id in run_map:
+                raise ValueError(
+                    f"replay run id {replay_id!r} would be used twice (recorded runs "
+                    f"{run_map[replay_id]!r} and {recorded_id!r}); remove the duplicate "
+                    "selection or rename the colliding run ids"
+                )
+            run_map[replay_id] = recorded_id
+    return run_map
 
 
 def compare_outcomes(recorded: RunOutcome | None, replayed: RunOutcome) -> list[str]:
