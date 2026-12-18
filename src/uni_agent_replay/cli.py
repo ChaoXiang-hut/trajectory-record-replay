@@ -171,6 +171,13 @@ async def _cmd_record(args: argparse.Namespace) -> int:
             f"  {outcome.run_id}: reward={outcome.reward} finished={outcome.finished} "
             f"exchanges={stats.get('exchanges', 0)} ({status})"
         )
+        if stats.get("error_responses"):
+            print(
+                f"WARNING: {outcome.run_id}: {stats['error_responses']} model response(s) had "
+                "HTTP >= 400; check the upstream settings/token — they are recorded and will be "
+                "replayed as-is",
+                file=sys.stderr,
+            )
     incomplete = [o for o in outcomes if (o.boundary_stats or {}).get("incomplete")]
     if incomplete:
         print(

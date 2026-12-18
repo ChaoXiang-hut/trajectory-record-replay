@@ -55,8 +55,9 @@ class FakeUpstream(AppServer):
     """Serves scripted completions selected by conversation turn.
 
     Each turn entry is ``{"kind": "json", "body": {...}}`` (a full completion
-    body) or ``{"kind": "sse", "body": bytes}`` (a raw SSE stream). The turn
-    index is ``max(0, (len(messages) - 1) // 2)`` and clamped to the script.
+    body) or ``{"kind": "sse", "body": bytes}`` (a raw SSE stream); both accept
+    an optional ``"status"`` to script error responses. The turn index is
+    ``max(0, (len(messages) - 1) // 2)`` and clamped to the script.
     """
 
     def __init__(self, turns: list[dict[str, Any]]):
@@ -74,5 +75,5 @@ class FakeUpstream(AppServer):
         turn = max(0, (len(messages) - 1) // 2)
         entry = self._turns[min(turn, len(self._turns) - 1)] if self._turns else {"kind": "json", "body": chat_response()}
         if entry["kind"] == "sse":
-            return web.Response(body=entry["body"], content_type="text/event-stream")
-        return web.json_response(entry["body"])
+            return web.Response(body=entry["body"], content_type="text/event-stream", status=entry.get("status", 200))
+        return web.json_response(entry["body"], status=entry.get("status", 200))

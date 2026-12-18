@@ -182,3 +182,49 @@ def test_replay_miss_returns_409_and_unknown_run_404(tmp_path):
     assert unknown_status == 404
     assert stats["r1"]["misses"] == 1
     assert stats["r1"]["remaining"] == 1
+
+
+def test_error_responses_are_counted_and_replayed(tmp_path):
+    """A fully transferred error response is valid evidence: counted, replayable."""
+    error_body = {"error": {"message": "model overloaded"}}
+
+    async def record():
+        writer = _writer(tmp_path, "rec-err")
+        _begin(writer)
+        fake = FakeUpstream([{"kind": "json", "status": 503, "body": error_body}])
+        fake_base = await fake.start()
+        boundary = RecordBoundary(writer, f"{fake_base}/v1")
+        base = await boundary.start()
+        try:
+            async with aiohttp.ClientSession() as client:
+                async with client.post(f"{base}/rec/r1/v1/chat/completions", json=STREAM_REQUEST) as resp:
+                    body = await resp.read()
+                    status = resp.status
+        finally:
+            await boundary.stop()
+            await fake.stop()
+        return writer, body, status, boundary.stats()["r1"]
+
+    writer, body, status, stats = asyncio.run(record())
+    assert status == 503
+    assert stats == {"exchanges": 1, "incomplete": 0, "error_responses": 1}
+    writer.finalize({})
+    recording = Recording.load(tmp_path, "rec-err")  # complete: the failure was fully recorded
+
+    async def replay():
+        boundary = ReplayBoundary(recording, run_map={"r1": "r1"})
+        base = await boundary.start()
+        try:
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    f"{base}/rep/rec-err/r1/v1/chat/completions", json=STREAM_REQUEST
+                ) as resp:
+                    body = await resp.read()
+                    status = resp.status
+        finally:
+            await boundary.stop()
+        return body, status
+
+    replayed_body, replayed_status = asyncio.run(replay())
+    assert replayed_status == 503
+    assert replayed_body == body

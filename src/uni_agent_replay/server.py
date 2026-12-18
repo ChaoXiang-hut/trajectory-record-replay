@@ -102,11 +102,13 @@ class RecordBoundary:
             self._session = aiohttp.ClientSession(timeout=self._timeout, auto_decompress=False)
         return self._session
 
-    def _note(self, run_id: str, complete: bool) -> None:
-        entry = self._stats.setdefault(run_id, {"exchanges": 0, "incomplete": 0})
+    def _note(self, run_id: str, complete: bool, status: int = 0) -> None:
+        entry = self._stats.setdefault(run_id, {"exchanges": 0, "incomplete": 0, "error_responses": 0})
         entry["exchanges"] += 1
         if not complete:
             entry["incomplete"] += 1
+        if status >= 400:
+            entry["error_responses"] += 1
 
     async def _commit_incomplete(
         self, run_id: str, run_writer, record: ExchangeRecord, body: bytes, chunks: list[ChunkRecord]
@@ -205,19 +207,19 @@ class RecordBoundary:
                 record.complete = True
             run_writer.promote_response(index)
             await run_writer.commit_exchange(record, body, chunks)
-            self._note(run_id, record.complete)
+            self._note(run_id, record.complete, record.response_status)
             return response
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             record.error = f"upstream {type(exc).__name__}: {exc}"
             await self._commit_incomplete(run_id, run_writer, record, body, chunks)
-            self._note(run_id, False)
+            self._note(run_id, False, record.response_status)
             if response is None:
                 return _error(502, record.error, kind="upstream_error")
             raise  # mid-stream: dropping the connection shows the truncation
         except ConnectionError as exc:
             record.error = f"client {type(exc).__name__}: {exc}"
             await self._commit_incomplete(run_id, run_writer, record, body, chunks)
-            self._note(run_id, False)
+            self._note(run_id, False, record.response_status)
             raise
         except asyncio.CancelledError:
             # Shutdown/disconnect cancellation: no commit attempt (the index
@@ -228,7 +230,7 @@ class RecordBoundary:
             # the evidence and fail closed via the incomplete path.
             record.error = f"internal {type(exc).__name__}: {exc}"
             await self._commit_incomplete(run_id, run_writer, record, body, chunks)
-            self._note(run_id, False)
+            self._note(run_id, False, record.response_status)
             raise
         finally:
             if not record.complete:
