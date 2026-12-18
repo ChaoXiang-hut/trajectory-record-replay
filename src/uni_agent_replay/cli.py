@@ -69,6 +69,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay.add_argument("--no-verify", action="store_true", help="skip blob hash verification on load")
     replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
+    replay.add_argument(
+        "--pacing",
+        action="store_true",
+        help="replay each exchange with its recorded model service time (scheduler research; slower by design)",
+    )
+
+    verify = sub.add_parser("verify", help="deep-check a replay report against its recording")
+    verify.add_argument("--recording-id", required=True)
+    verify.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
+    verify.add_argument("--report", type=Path, required=True, help="JSON report written by replay --out")
+    verify.add_argument("--no-verify", action="store_true", help="skip blob hash verification on load")
 
     selfcheck = sub.add_parser("selfcheck", help="verify record/replay without a real model")
     selfcheck.add_argument("--work-dir", type=Path, default=None)
@@ -145,6 +156,14 @@ def _load_job(path: Path) -> dict[str, Any]:
 def _import_modules(names: list[str]) -> None:
     for name in names:
         importlib.import_module(name)
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
+    return ordered[index]
 
 
 async def _cmd_record(args: argparse.Namespace) -> int:
@@ -239,9 +258,15 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         timeout_s=args.timeout,
         boundary_token=args.boundary_token,
         agent_host=args.agent_host,
+        pacing=args.pacing,
     )
 
-    report: dict[str, Any] = {"recording_id": recording.recording_id, "runs": [], "passed": True}
+    report: dict[str, Any] = {
+        "recording_id": recording.recording_id,
+        "run_map": run_map,
+        "runs": [],
+        "passed": True,
+    }
     for outcome in outcomes:
         recorded = recording.outcome(run_map[outcome.run_id])
         diffs = runner.compare_outcomes(recorded, outcome)
@@ -257,11 +282,21 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
                 "remaining": (outcome.boundary_stats or {}).get("remaining", 0),
                 "misses": (outcome.boundary_stats or {}).get("misses", 0),
                 "error": outcome.error,
+                "wall_s": outcome.wall_s,
+                "extra_info": outcome.extra_info,
                 "diffs": diffs,
             }
         )
         if diffs:
             report["passed"] = False
+    walls = [o.wall_s for o in outcomes]
+    report["summary"] = {
+        "runs": len(outcomes),
+        "succeeded": sum(1 for o in outcomes if o.error is None),
+        "p50_wall_s": _percentile(walls, 0.50),
+        "p95_wall_s": _percentile(walls, 0.95),
+        "p99_wall_s": _percentile(walls, 0.99),
+    }
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -275,7 +310,58 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         )
         for diff in run["diffs"]:
             print(f"    - {diff}")
+    summary = report["summary"]
+    print(
+        f"  summary: {summary['succeeded']}/{summary['runs']} ok, "
+        f"wall p50={summary['p50_wall_s']:.2f}s p95={summary['p95_wall_s']:.2f}s "
+        f"p99={summary['p99_wall_s']:.2f}s"
+    )
     return 0 if report["passed"] else 1
+
+
+def _verify_against_recording(recording, report: dict[str, Any]) -> dict[str, list[str]]:
+    """Deep-diff every replay report entry against the recorded run."""
+    results: dict[str, list[str]] = {}
+    run_map = report.get("run_map") or {}
+    for run in report.get("runs", []):
+        diffs: list[str] = list(run.get("diffs") or [])
+        recorded_id = run_map.get(run.get("run_id"), run.get("run_id"))
+        recorded = recording.outcome(recorded_id) if recorded_id else None
+        if recorded is None:
+            diffs.append(f"no recorded outcome for {recorded_id!r}")
+        else:
+            if run.get("reward") != recorded.reward:
+                diffs.append(f"reward: recording={recorded.reward!r} report={run.get('reward')!r}")
+            if run.get("finished") != recorded.finished:
+                diffs.append(f"finished: recording={recorded.finished!r} report={run.get('finished')!r}")
+            if run.get("extra_info") != recorded.extra_info:
+                diffs.append("extra_info differs between recording and replay report")
+        results[run.get("run_id", "?")] = diffs
+    return results
+
+
+async def _cmd_verify(args: argparse.Namespace) -> int:
+    from .store import Recording
+
+    recording = await asyncio.to_thread(
+        Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify
+    )
+    report = json.loads(args.report.read_text(encoding="utf-8"))
+    if report.get("recording_id") != recording.recording_id:
+        print(
+            f"ERROR: report is for recording {report.get('recording_id')!r}, not {recording.recording_id!r}",
+            file=sys.stderr,
+        )
+        return 1
+    results = _verify_against_recording(recording, report)
+    failed = False
+    for run_id, diffs in results.items():
+        status = "ok" if not diffs else "MISMATCH"
+        print(f"  {run_id}: [{status}]")
+        for diff in diffs:
+            print(f"    - {diff}")
+        failed = failed or bool(diffs)
+    return 1 if failed else 0
 
 
 async def _cmd_selfcheck(args: argparse.Namespace) -> int:
@@ -293,4 +379,6 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_replay(args))
     if args.command == "selfcheck":
         return asyncio.run(_cmd_selfcheck(args))
+    if args.command == "verify":
+        return asyncio.run(_cmd_verify(args))
     return 2

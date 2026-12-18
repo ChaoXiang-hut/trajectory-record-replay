@@ -230,6 +230,7 @@ async def replay_runs(
     timeout_s: float | None = None,
     boundary_token: str | None = None,
     agent_host: str | None = None,
+    pacing: bool = False,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
     """Replay recorded runs with the model replaced by the recording.
 
@@ -257,6 +258,8 @@ async def replay_runs(
         raise ValueError("no runs selected for replay")
 
     boundary = ReplayBoundary(recording, run_map=run_map, boundary_token=boundary_token)
+    if pacing:
+        boundary.enable_pacing()
     base = await boundary.start(host, port)
     agent_base = _agent_base_url(base, agent_host)
     semaphore = asyncio.Semaphore(max(1, concurrency))

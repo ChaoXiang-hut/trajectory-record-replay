@@ -302,6 +302,8 @@ class ReplayBoundary:
         self._miss_counts: dict[str, int] = {}
         self._miss_examples: dict[str, list[dict[str, Any]]] = {}
         self._token = boundary_token
+        self._pacing = False
+        self._pacing_max_s = 0.0
         self._server = AppServer(web.Application(client_max_size=_MAX_BODY_BYTES))
         self._server.app.router.add_get("/healthz", self._health)
         self._server.app.router.add_get("/stats", self._stats_handler)
@@ -362,6 +364,11 @@ class ReplayBoundary:
         if len(examples) < 20:
             examples.append({"path": path, "kind": summary.kind, "digest": summary.digest[:16], "message": message})
 
+    def enable_pacing(self, *, max_delay_s: float = 120.0) -> None:
+        """Serve each exchange with its recorded model service time (clamped)."""
+        self._pacing = True
+        self._pacing_max_s = max_delay_s
+
     async def _handle(self, request: web.Request) -> web.Response:
         if unauthorized := self._unauthorized(request):
             return unauthorized
@@ -383,6 +390,11 @@ class ReplayBoundary:
         except ReplayMiss as exc:
             self._record_miss(run_id, path, summary, str(exc))
             return _error(409, f"replay miss: {exc}", kind="replay_miss")
+
+        if self._pacing and record.upstream_done_at is not None and record.started_at is not None:
+            delay = min(record.upstream_done_at - record.started_at, self._pacing_max_s)
+            if delay > 0:
+                await asyncio.sleep(delay)
 
         blob = await asyncio.to_thread(self._recording.read_response, self._run_map[run_id], record.index)
         # Load-time verification already hashed every blob; only re-hash when

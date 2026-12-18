@@ -171,6 +171,21 @@ class RunWriter:
             return False
         return self._next_index == len(self._records) and all(r.complete for r in self._records)
 
+    def duplicate_digests(self) -> list[str]:
+        """Request summaries that repeat within this run.
+
+        Repeats mean a non-deterministic or retried request shape; replay will
+        consume them in recorded order, which callers may want to know about.
+        """
+        seen: set[tuple[str, str]] = set()
+        dupes: list[str] = []
+        for record in self._records:
+            key = (record.summary_kind, record.summary)
+            if key in seen and record.summary not in dupes:
+                dupes.append(record.summary)
+            seen.add(key)
+        return dupes
+
     def summary(self, outcome: RunOutcome | None) -> RunSummary:
         return RunSummary(
             run_id=self._meta.run_id,
@@ -233,6 +248,15 @@ class RecordingWriter:
 
     def finalize(self, outcomes: dict[str, RunOutcome]) -> Path:
         """Write the manifest; the recording is replayable only after this."""
+        for run_id, run_writer in self._runs.items():
+            dupes = run_writer.duplicate_digests()
+            if dupes:
+                logger.warning(
+                    "run %s: %d request summary digest(s) repeat (non-deterministic or retried "
+                    "requests); replay will consume them in recorded order",
+                    run_id,
+                    len(dupes),
+                )
         self._manifest.runs = [self._runs[run_id].summary(outcomes.get(run_id)) for run_id in sorted(self._runs)]
         self._manifest.complete = all(r.complete for r in self._manifest.runs)
         path = self.dir / _MANIFEST_FILE
