@@ -57,6 +57,19 @@ _SAMPLE_METRIC_PATHS = (
     ("self", "vmrss_mib"),
     ("self", "vmhwm_mib"),
     ("self", "threads"),
+    # PSI: stall time shares expose hidden CPU / memory / IO contention that
+    # utilisation alone misses (the first signal of oversubscription pain).
+    ("psi", "cpu", "some_avg60"),
+    ("psi", "cpu", "some_total"),
+    ("psi", "memory", "some_avg60"),
+    ("psi", "memory", "full_avg60"),
+    ("psi", "memory", "some_total"),
+    ("psi", "io", "some_avg60"),
+    ("psi", "io", "full_avg60"),
+    # vmstat: OOM kills and page-fault counters.
+    ("vmstat", "oom_kill"),
+    ("vmstat", "pgmajfault"),
+    ("vmstat", "pgfault"),
 )
 
 
@@ -70,14 +83,33 @@ def summarize_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
         summary["first_ts"] = samples[0].get("ts")
         summary["last_ts"] = samples[-1].get("ts")
         summary["duration_s"] = round(float(samples[-1].get("ts", 0)) - float(samples[0].get("ts", 0)), 3)
-    for section, key in _SAMPLE_METRIC_PATHS:
-        values = [
-            float(sample[section][key])
-            for sample in samples
-            if isinstance(sample.get(section), dict) and sample[section].get(key) is not None
-        ]
-        if values:
-            summary["metrics"][f"{section}.{key}"] = metric_stats(values)
+    for path in _SAMPLE_METRIC_PATHS:
+        # Value at path may be nested (psi.cpu.some_avg60); carry deltas where
+        # the metric is a monotone counter so totals are comparable across runs.
+        raw_values = []
+        deltas: list[float] = []
+        prev = None
+        for sample in samples:
+            cur: Any = sample
+            for key in path:
+                cur = cur.get(key) if isinstance(cur, dict) else None
+                if cur is None:
+                    break
+            if cur is None:
+                continue
+            try:
+                value = float(cur)
+            except (TypeError, ValueError):
+                continue
+            raw_values.append(value)
+            if prev is not None:
+                deltas.append(value - prev)
+            prev = value
+        if raw_values:
+            name = ".".join(path)
+            summary["metrics"][name] = metric_stats(raw_values)
+            if path[0] == "vmstat" or (len(path) == 3 and path[-1].endswith("_total")):
+                summary["metrics"][name]["delta_total"] = round(sum(deltas), 3)
     return summary
 
 
@@ -93,12 +125,17 @@ def summarize_trajectory(
     (exchanges recorded vs. matched/missed on replay).
     """
     walls = [outcome.wall_s for outcome in outcomes]
+    rewards = [float(outcome.reward) for outcome in outcomes if isinstance(outcome.reward, (int, float))]
+    finished = [1.0 if outcome.finished else 0.0 for outcome in outcomes if outcome.finished is not None]
     summary: dict[str, Any] = {
         "mode": mode,
         "runs": len(outcomes),
         "succeeded": sum(1 for outcome in outcomes if outcome.error is None),
         "failed": sum(1 for outcome in outcomes if outcome.error is not None),
         "wall_s": metric_stats(walls),
+        "reward_rate": round(sum(1 for r in rewards if r > 0) / len(rewards), 4) if rewards else None,
+        "reward_mean": round(sum(rewards) / len(rewards), 4) if rewards else None,
+        "finished_rate": round(sum(finished) / len(finished), 4) if finished else None,
     }
     if mode == "record":
         summary["exchanges_recorded"] = sum(o.exchange_count for o in outcomes)

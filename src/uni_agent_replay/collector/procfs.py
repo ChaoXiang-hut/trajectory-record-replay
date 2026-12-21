@@ -145,3 +145,39 @@ def rate(prev: float, cur: float, interval_s: float) -> float:
     if interval_s <= 0:
         return 0.0
     return max(0.0, (cur - prev) / interval_s)
+
+
+# ---------------------------------------------------------------------------
+# Pressure stall information (/proc/pressure/{cpu,memory,io})
+# ---------------------------------------------------------------------------
+def parse_pressure(content: str) -> dict[str, float]:
+    """Parse one PSI file: ``some``/``full`` lines with avg10/60/300 and total."""
+    out: dict[str, float] = {}
+    for line in content.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        kind = parts[0]
+        for item in parts[1:]:
+            if "=" not in item:
+                continue
+            key, value = item.split("=", 1)
+            try:
+                out[f"{kind}_{key}"] = float(value)
+            except ValueError:
+                continue
+    return out
+
+
+def parse_vmstat(content: str) -> dict[str, int]:
+    """Selected cumulative counters from /proc/vmstat (OOM / page faults)."""
+    wanted = ("oom_kill", "compact_stall", "pgmajfault", "pgfault", "nr_free_pages", "nr_zone_inactive_anon")
+    out: dict[str, int] = {}
+    for line in content.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in wanted:
+            try:
+                out[parts[0]] = int(parts[1])
+            except ValueError:
+                continue
+    return out

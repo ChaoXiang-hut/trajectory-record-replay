@@ -120,6 +120,8 @@ class RunOutcome:
     exchange_count: int = 0
     complete: bool = False
     boundary_stats: dict[str, Any] = field(default_factory=dict)
+    #: Replay-only: per-request serving timeline from the replay boundary.
+    timeline: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

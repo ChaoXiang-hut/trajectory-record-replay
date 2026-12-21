@@ -1,0 +1,391 @@
+"""Tests for the oversubscription-oriented metrics added to the collector.
+
+Covers: PSI/vmstat parsers, AgentEnv cgroup/slot/firecracker parsers, sandbox
+oversubscription math, exchange-level trajectory timing (TTFT, inter-turn gap,
+tokens, tool names), replay timeline gaps, DSH session.jsonl parsing,
+resource aggregation and the cross-tag comparison report.
+"""
+
+from __future__ import annotations
+
+import json
+
+from uni_agent_replay.collector import (
+    build_comparison,
+    comparison_markdown,
+    parse_session_jsonl,
+    summarize_exchange_records,
+    summarize_fc_procs,
+    summarize_replay_timeline,
+    summarize_resources,
+    summarize_sandboxes,
+)
+from uni_agent_replay.collector.cgroup import (
+    parse_cgroup_stat,
+    parse_cpu_max,
+    parse_kv_int,
+    parse_limit,
+    read_cgroup_dir,
+    read_firecracker_procs,
+    read_slot_cgroups,
+)
+from uni_agent_replay.collector.procfs import parse_pressure, parse_vmstat
+from uni_agent_replay.collector.trajectory import (
+    aggregate_runs,
+    comparison_row,
+    decode_response_tool_calls,
+    decode_response_usage,
+    summarize_dsh_sessions_dir,
+)
+
+PSI_FIXTURE = (
+    "some avg10=1.50 avg60=0.80 avg300=0.25 total=123456\n"
+    "full avg10=0.30 avg60=0.10 avg300=0.05 total=65432\n"
+)
+VMSTAT_FIXTURE = "oom_kill 2\npgmajfault 44\npgfault 9999\nnr_free_pages 555\nother 1\n"
+CPU_STAT_FIXTURE = (
+    "usage_usec 2000000\nuser_usec 1500000\nsystem_usec 500000\n"
+    "nr_periods 100\nnr_throttled 12\nthrottled_usec 340000\n"
+)
+MEM_STAT_FIXTURE = "anon 1000\nfile 2000\nshmem 300\nslab 50\nother 9\n"
+MEM_EVENTS_FIXTURE = "low 0\nhigh 3\nmax 0\noom 0\noom_kill 1\noom_group_kill 0\n"
+
+
+def test_parse_pressure_and_vmstat() -> None:
+    psi = parse_pressure(PSI_FIXTURE)
+    assert psi["some_avg60"] == 0.8 and psi["full_total"] == 65432
+    vm = parse_vmstat(VMSTAT_FIXTURE)
+    assert vm == {"oom_kill": 2, "pgmajfault": 44, "pgfault": 9999, "nr_free_pages": 555}
+
+
+def test_parse_cgroup_stat_derives_cores_and_throttle() -> None:
+    out = parse_cgroup_stat(
+        cpu_stat=CPU_STAT_FIXTURE,
+        cpu_max="1000000 100000\n",
+        memory_current="5000",
+        memory_peak="6000",
+        memory_max="1073741824",
+        memory_high="max",
+        swap_current="128",
+        memory_events=MEM_EVENTS_FIXTURE,
+        memory_stat=MEM_STAT_FIXTURE,
+        prev_cpu_stat={"usage_usec": 1000000, "nr_periods": 50, "nr_throttled": 2, "throttled_usec": 40000},
+        interval_s=2.0,
+    )
+    assert out["cpu_max"] == {"quota_us": 1000000, "period_us": 100000, "cores": 10.0}
+    assert out["cpu_cores"] == 0.5  # 1s of CPU over a 2s interval
+    assert out["throttle_pct_delta"] == 20.0  # 10 of 50 periods throttled
+    assert out["nr_throttled_delta"] == 10
+    assert out["memory_current_bytes"] == 5000
+    assert out["memory_max_bytes"] == 1073741824
+    assert out["memory_high_bytes"] is None
+    assert out["memory_events"]["oom_kill"] == 1
+    assert out["memory_stat"]["anon"] == 1000
+
+
+def test_parse_cpu_max_and_limit_variants() -> None:
+    assert parse_cpu_max("max 100000") == {"quota_us": None, "period_us": 100000, "cores": None}
+    assert parse_cpu_max("bad") == {"quota_us": None, "period_us": None, "cores": None}
+    assert parse_limit("max") is None and parse_limit("4096") == 4096
+    assert parse_kv_int("a 1\nb x\nc 3\n") == {"a": 1, "c": 3}
+
+
+def test_read_cgroup_dir_and_slots_from_fake_tree(tmp_path) -> None:
+    base = tmp_path / "aenv"
+    base.mkdir()
+    (base / "cpu.stat").write_text(CPU_STAT_FIXTURE, encoding="utf-8")
+    (base / "cpu.max").write_text("500000 100000\n", encoding="utf-8")
+    (base / "memory.current").write_text("1000", encoding="utf-8")
+    (base / "memory.max").write_text("max", encoding="utf-8")
+    (base / "memory.events").write_text(MEM_EVENTS_FIXTURE, encoding="utf-8")
+    cg = read_cgroup_dir(str(base), None, 1.0)
+    assert cg["cpu_max"]["cores"] == 5.0
+    assert cg["memory_current_bytes"] == 1000
+    assert read_cgroup_dir(str(tmp_path / "missing"), None, 1.0) == {}
+
+    slot = base / "firecracker-slot-0"
+    slot.mkdir()
+    (slot / "cgroup.procs").write_text("101\n102\n", encoding="utf-8")
+    (slot / "cpu.stat").write_text(CPU_STAT_FIXTURE, encoding="utf-8")
+    (slot / "memory.current").write_text("2048", encoding="utf-8")
+    (slot / "memory.peak").write_text("4096", encoding="utf-8")
+    (slot / "memory.max").write_text("8192", encoding="utf-8")
+    (slot / "memory.events").write_text(MEM_EVENTS_FIXTURE, encoding="utf-8")
+    (slot / "memory.stat").write_text(MEM_STAT_FIXTURE, encoding="utf-8")
+    slots = read_slot_cgroups(str(base))
+    assert len(slots) == 1
+    assert slots[0]["slot"] == "firecracker-slot-0"
+    assert slots[0]["pid_count"] == 2
+    assert slots[0]["memory_current_bytes"] == 2048
+    assert slots[0]["memory_events"]["oom_kill"] == 1
+    assert slots[0]["memory_stat"] == {"anon": 1000, "file": 2000, "shmem": 300}
+
+
+def test_read_firecracker_procs_and_summary(tmp_path) -> None:
+    proc = tmp_path / "proc"
+    fc = proc / "321"
+    fc.mkdir(parents=True)
+    (fc / "comm").write_text("firecracker\n", encoding="utf-8")
+    (fc / "status").write_text("Name:\tfirecracker\nVmRSS:\t  2048 kB\n", encoding="utf-8")
+    (fc / "smaps_rollup").write_text("Rss: 0 kB\nPss:  1024 kB\n", encoding="utf-8")
+    stat = "321 (firecracker) S 1 1 1 0 -1 0 0 0 0 0 100 50 0 0 20 0 1 0 10 100 50\n"
+    (fc / "stat").write_text(stat, encoding="utf-8")
+    (fc / "cgroup").write_text("0::/aenv/firecracker-slot-3\n", encoding="utf-8")
+    procs = read_firecracker_procs(str(proc))
+    assert len(procs) == 1
+    p = procs[0]
+    assert p["pid"] == 321 and p["slot"] == "firecracker-slot-3"
+    assert p["rss_bytes"] == 2048 * 1024 and p["pss_bytes"] == 1024 * 1024
+    fc_row, cur = summarize_fc_procs(procs, prev_jiffies={321: 100}, interval_s=2.0, clk_tck=100.0)
+    assert fc_row["count"] == 1
+    assert fc_row["pss_to_rss_ratio"] == 0.5
+    assert fc_row["cpu_cores"] == 0.25  # 50 jiffies / 100 Hz / 2 s
+    assert cur == {321: 150}
+
+
+def test_summarize_sandboxes_oversub_ratios() -> None:
+    sandboxes = [
+        {"sandboxID": "s1", "alias": "tpl", "state": "running", "cpuCount": 2, "memoryMB": 4096},
+        {"sandboxID": "s2", "alias": "tpl", "state": "running", "cpuCount": 4, "memoryMB": 8192},
+        {"sandboxID": "s3", "alias": "tpl", "state": "paused", "cpuCount": 8, "memoryMB": 16384},
+    ]
+    guest = {"s1": {"cpuUsedPct": 12.5, "memUsed": 1024}, "s2": {"cpuUsedPct": 40.0, "memUsed": 2048}}
+    summary, rows = summarize_sandboxes(sandboxes, guest, cpu_capacity_cores=4.0, mem_capacity_bytes=8 * 1024**3)
+    assert summary["sandbox_count"] == 2
+    assert summary["allocated_vcpu"] == 6
+    assert summary["allocated_mem_mb"] == 12288
+    assert summary["oversub"]["cpu_ratio"] == 1.5
+    assert summary["oversub"]["mem_declared_ratio"] == 1.5  # 12 GiB declared / 8 GiB capacity
+    assert [r["sandbox_id"] for r in rows] == ["s1", "s2"]
+    assert rows[0]["guest"]["cpuUsedPct"] == 12.5
+
+
+def test_summarize_exchange_records_timing_tokens_and_gaps() -> None:
+    def sse_usage(prompt: int, completion: int, tool: str | None = None) -> bytes:
+        lines = []
+        if tool:
+            lines.append(
+                "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": tool}}]}}]})
+            )
+        lines.append("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "tool_calls" if tool else "stop"}]}))
+        lines.append("data: " + json.dumps({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                                                                       "prompt_tokens_details": {"cached_tokens": 5},
+                                                                       "completion_tokens_details": {"reasoning_tokens": 7}}}))
+        lines.append("data: [DONE]")
+        return ("\n\n".join(lines) + "\n\n").encode()
+
+    records = [
+        {
+            "index": 0, "response_status": 200, "complete": True, "request_bytes": 10, "response_bytes": 100,
+            "chunk_count": 3, "started_at": 100.0, "upstream_started_at": 100.1, "upstream_done_at": 102.1,
+            "upstream_started_mono_ns": 1_000_000_000,
+            "_chunks": [{"m": 1_100_000_000}, {"m": 1_500_000_000}, {"m": 2_100_000_000}],
+        },
+        {
+            "index": 1, "response_status": 200, "complete": True, "request_bytes": 20, "response_bytes": 200,
+            "chunk_count": 1, "started_at": 105.0, "upstream_started_at": 105.1, "upstream_done_at": 106.1,
+            "upstream_started_mono_ns": 5_000_000_000,
+            "_chunks": [{"m": 5_200_000_000}],
+        },
+    ]
+    blobs = {0: sse_usage(100, 50, tool="bash"), 1: sse_usage(120, 10)}
+    out = summarize_exchange_records(records, read_blob=lambda i: blobs[i])
+    assert out["exchanges"] == 2
+    assert out["ttft_ms"]["n"] == 2
+    assert out["ttft_ms"]["p50"] in (100.0, 200.0)
+    assert out["decode_ms"]["n"] == 1
+    assert abs(out["decode_ms"]["p50"] - 1000.0) < 0.01
+    assert out["inter_turn_gap_ms"]["n"] == 1
+    assert abs(out["inter_turn_gap_ms"]["p50"] - 2900.0) < 0.01  # 105.0 - 102.1 s
+    assert out["tokens"] == {"prompt": 220, "completion": 60, "cached": 10, "reasoning": 14, "reported": 2}
+    assert out["tool_call_names"] == {"bash": 1}
+    assert out["finish_reasons"] == {"tool_calls": 1, "stop": 1}
+    assert out["tool_calls_total"] == 1
+    assert out["error_responses"] == 0 and out["incomplete_exchanges"] == 0
+
+
+def test_decode_usage_and_tool_calls_from_json_completion() -> None:
+    body = json.dumps(
+        {
+            "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": "hi",
+                                                      "tool_calls": [{"function": {"name": "submit"}}]}}
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+        }
+    ).encode()
+    assert decode_response_usage(body)["total_tokens"] == 7
+    tc = decode_response_tool_calls(body)
+    assert tc == {"tool_calls": ["submit"], "finish_reason": "stop", "assistant_message": 1}
+
+
+def test_summarize_replay_timeline_gaps() -> None:
+    timeline = [
+        {"index": 0, "started_at": 10.0, "served_at": 10.5, "served_ms": 500.0, "pacing_pause_ms": 0.0, "recorded_model_ms": 400.0},
+        {"index": 1, "started_at": 13.0, "served_at": 13.2, "served_ms": 200.0, "pacing_pause_ms": 100.0, "recorded_model_ms": 150.0},
+    ]
+    out = summarize_replay_timeline([timeline])
+    assert out["replay_model_ms"]["n"] == 2
+    assert out["replay_inter_turn_gap_ms"]["n"] == 1
+    assert abs(out["replay_inter_turn_gap_ms"]["p50"] - 2500.0) < 0.01  # 13.0 - 10.5 s
+    assert out["recorded_model_ms"]["max"] == 400.0
+
+
+def test_parse_session_jsonl_and_dir(tmp_path) -> None:
+    events = [
+        {"type": "step/start", "time": 1000, "data": {"step": 1}},
+        {"type": "tool/call", "time": 1100, "data": {"callId": "c1", "name": "bash"}},
+        {"type": "tool/result", "time": 1600, "data": {"step": 1, "message": {"source": {"callId": "c1"}, "content": [{"isError": False}]}}},
+        {"type": "step/end", "time": 2000, "data": {"step": 1}},
+        {"type": "assistant/message", "time": 1700, "data": {}},
+    ]
+    parsed = parse_session_jsonl(events)
+    assert parsed["steps"] == 1 and parsed["tool_calls"] == 1 and parsed["assistant_messages"] == 1
+    assert parsed["tool_time_ms"]["p50"] == 500.0
+    assert parsed["by_tool"]["bash"]["calls"] == 1
+    assert parsed["steps_ms"]["p50"] == 1000.0
+    run_dir = tmp_path / "run1" / "dsh_sessions"
+    run_dir.mkdir(parents=True)
+    (run_dir / "a.session.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    out = summarize_dsh_sessions_dir(tmp_path)
+    assert out["files"] == 1 and out["tool_calls"] == 1
+    assert out["by_tool"]["bash"]["sessions"] == 1
+
+
+def test_summarize_resources_and_comparison(tmp_path) -> None:
+    rows = [
+        {
+            "ts": 1.0,
+            "cgroup": {"cpu_cores": 2.0, "memory_current_bytes": 1000, "memory_peak_bytes": 2000,
+                       "swap_current_bytes": 10, "throttle_pct_delta": 5.0, "cpu_stat": {"nr_throttled": 3},
+                       "memory_events": {"oom_kill": 0}, "cpu_max": {"cores": 10.0}, "memory_max_bytes": 10_000},
+            "fc": {"count": 2, "rss_bytes": 4000, "pss_bytes": 2000, "cpu_cores": 0.5, "pss_to_rss_ratio": 0.5},
+            "slot_count": 2, "slot_cpu_cores_sum": 0.4,
+            "slots": [{"slot": "firecracker-slot-0", "cpu_nr_throttled": 1, "cpu_throttled_usec": 100,
+                       "memory_current_bytes": 800, "memory_events": {"oom_kill": 0}}],
+            "sandbox_count": 2, "allocated_vcpu": 4, "allocated_mem_mb": 8192,
+            "oversub": {"cpu_ratio": 0.4, "mem_declared_ratio": 0.8},
+            "numa": {"nodes": {"node0": {"MemUsed": 123}}},
+        },
+        {
+            "ts": 2.0,
+            "cgroup": {"cpu_cores": 4.0, "memory_current_bytes": 3000, "memory_peak_bytes": 4000,
+                       "swap_current_bytes": 20, "throttle_pct_delta": 15.0, "cpu_stat": {"nr_throttled": 9},
+                       "memory_events": {"oom_kill": 1}, "cpu_max": {"cores": 10.0}, "memory_max_bytes": 10_000},
+            "fc": {"count": 3, "rss_bytes": 6000, "pss_bytes": 3000, "cpu_cores": 1.5, "pss_to_rss_ratio": 0.5},
+            "slot_count": 1, "slot_cpu_cores_sum": 0.9,
+            "slots": [{"slot": "firecracker-slot-1", "cpu_nr_throttled": 7, "cpu_throttled_usec": 900,
+                       "memory_current_bytes": 1200, "memory_events": {"oom_kill": 1}}],
+            "sandbox_count": 3, "allocated_vcpu": 6, "allocated_mem_mb": 12288,
+            "oversub": {"cpu_ratio": 0.6, "mem_declared_ratio": 1.2},
+            "numa": {"nodes": {"node0": {"MemUsed": 456}}},
+        },
+    ]
+    res = summarize_resources(rows, sandbox_lifetimes=[{"sandbox_id": "s1", "lifetime_s": 3.0}])
+    assert res["samples"] == 2
+    assert res["cgroup"]["cpu_cores"]["max"] == 4.0
+    assert res["cgroup"]["oom_kills_total"] == 1
+    assert res["firecracker"]["pss_to_rss_ratio"]["mean"] == 0.5
+    assert res["slots"]["active_count"]["max"] == 2
+    assert res["oversub"]["sandbox_count"]["max"] == 3
+    assert res["numa"]["nodes"]["node0"]["MemUsed"] == 456
+    assert res["sandboxes"][0]["sandbox_id"] == "s1"
+
+    tag_dir = tmp_path / "run_a"
+    tag_dir.mkdir()
+    summary = {
+        "mode": "replay",
+        "system": {"sample_count": 2, "metrics": {"cpu.total": {"mean": 12.0, "p95": 30.0}, "psi.memory.some_avg60": {"max": 4.5},
+                                                   "vmstat.oom_kill": {"delta_total": 1}}},
+        "resources": res,
+        "trajectory": {"runs": 2, "succeeded": 2, "failed": 0, "wall_s": {"p95": 12.5}, "exchanges_total": 10,
+                       "replay_misses": 0, "reward_rate": 0.5, "finished_rate": 1.0,
+                       "inter_turn_gap_ms": {"p50": 100.0, "p95": 200.0, "p99": 300.0},
+                       "tool_time_ms": {"p50": 50.0, "p95": 80.0, "p99": 90.0}},
+    }
+    (tag_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    cmp = build_comparison({"a": tag_dir / "summary.json", "b": tmp_path / "missing.json"})
+    assert cmp["runs"]["a"]["resources"]["cgroup_cpu_cores_mean"] == 3.0
+    assert cmp["runs"]["a"]["trajectory"]["inter_turn_gap_p95_ms"] == 200.0
+    assert cmp["runs"]["a"]["system"]["psi_memory_some_avg60_max"] == 4.5
+    md = comparison_markdown(cmp)
+    assert "| inter-turn gap p95 ms | 200.000 | - |" in md
+    assert "cgroup oom kills" in md
+
+
+def test_comparison_row_flattens_missing_fields() -> None:
+    row = comparison_row({})
+    assert row["system"]["cpu_total_mean"] is None
+    assert row["resources"]["cgroup_oom_kills"] is None
+    assert row["trajectory"]["reward_rate"] is None
+
+
+def test_aggregate_runs_pools_distributions() -> None:
+    runs = [
+        {"exchanges": 1, "tokens": {"prompt": 10, "completion": 5}, "per_exchange": [{"model_ms": 100.0, "ttft_ms": 30.0,
+                                                                                    "inter_turn_gap_ms": 20.0}]},
+        {"exchanges": 1, "tokens": {"prompt": 20, "completion": 5}, "per_exchange": [{"model_ms": 300.0, "ttft_ms": 50.0,
+                                                                                    "inter_turn_gap_ms": 40.0}]},
+    ]
+    agg = aggregate_runs("replay", runs)
+    assert agg["runs"] == 2 and agg["exchanges"] == 2
+    assert agg["model_latency_ms"]["mean"] == 200.0
+    assert agg["ttft_ms"]["n"] == 2
+    assert agg["inter_turn_gap_ms"]["p95"] == 40.0
+    assert agg["tokens"]["prompt"] == 30
+
+
+def test_replay_boundary_records_serving_timeline(tmp_path) -> None:
+    """The replay boundary captures arrival / served times for latency metrics."""
+    import asyncio
+
+    import aiohttp
+
+    from uni_agent_replay.fake_upstream import FakeUpstream, chat_response
+    from uni_agent_replay.models import Manifest, RunMeta, now_iso
+    from uni_agent_replay.server import RecordBoundary, ReplayBoundary
+    from uni_agent_replay.store import Recording, RecordingWriter
+
+    payload = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+
+    async def record():
+        writer = RecordingWriter(tmp_path, "rec-t", Manifest.new("rec-t", uni_agent_commit=None, plugin_version="t"))
+        writer.begin_run(RunMeta(run_id="r1", created_at=now_iso(), task_config={}))
+        fake = FakeUpstream([{"kind": "json", "body": chat_response("a")}, {"kind": "json", "body": chat_response("b")}])
+        fake_base = await fake.start()
+        boundary = RecordBoundary(writer, f"{fake_base}/v1")
+        base = await boundary.start()
+        try:
+            async with aiohttp.ClientSession() as client:
+                for _ in range(2):
+                    async with client.post(f"{base}/rec/r1/v1/chat/completions", json=payload) as resp:
+                        await resp.read()
+        finally:
+            await boundary.stop()
+            await fake.stop()
+        writer.finalize({})
+
+    asyncio.run(record())
+    recording = Recording.load(tmp_path, "rec-t")
+
+    async def replay():
+        boundary = ReplayBoundary(recording, run_map={"r1": "r1"})
+        base = await boundary.start()
+        try:
+            async with aiohttp.ClientSession() as client:
+                for _ in range(2):
+                    async with client.post(f"{base}/rep/rec-t/r1/v1/chat/completions", json=payload) as resp:
+                        await resp.read()
+            return boundary.timing()
+        finally:
+            await boundary.stop()
+
+    timing = asyncio.run(replay())
+    rows = timing["r1"]
+    assert len(rows) == 2
+    assert rows[0]["started_at"] <= rows[1]["started_at"]
+    assert all(r["served_ms"] >= 0 for r in rows)
+    assert rows[0]["response_bytes"] > 0
+    tl = summarize_replay_timeline([rows])
+    assert tl["replay_model_ms"]["n"] == 2
+    assert tl["replay_inter_turn_gap_ms"]["n"] == 1

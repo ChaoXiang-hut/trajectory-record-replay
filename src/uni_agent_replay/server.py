@@ -128,7 +128,7 @@ class RecordBoundary:
         return web.json_response({"mode": "record", "ready": True})
 
     async def _stats_handler(self, _request: web.Request) -> web.Response:
-        if unauthorized := self._unauthorized(_request):
+        if (unauthorized := self._unauthorized(_request)) is not None:
             return unauthorized
         return web.json_response(self.stats())
 
@@ -165,7 +165,7 @@ class RecordBoundary:
             logger.exception("run %s: failed to persist exchange %d", run_id, record.index)
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
-        if unauthorized := self._unauthorized(request):
+        if (unauthorized := self._unauthorized(request)) is not None:
             return unauthorized
         run_id = request.match_info["run_id"]
         path = _full_path(request, request.match_info.get("tail") or "")
@@ -308,6 +308,10 @@ class ReplayBoundary:
         }
         self._miss_counts: dict[str, int] = {}
         self._miss_examples: dict[str, list[dict[str, Any]]] = {}
+        # Per-request serving timeline (replay side): request arrival, servo
+        # start (after any pacing sleep) and elapsed ms. Used to derive replay
+        # model latency and inter-turn gaps without touching the recording.
+        self._timeline: dict[str, list[dict[str, Any]]] = {}
         self._token = boundary_token
         self._pacing = False
         self._pacing_max_s = 0.0
@@ -323,6 +327,13 @@ class ReplayBoundary:
 
     async def stop(self) -> None:
         await self._server.stop()
+
+    def timing(self) -> dict[str, list[dict[str, Any]]]:
+        """Per-run replay serving timeline: arrival, service start/end, pause."""
+        out: dict[str, list[dict[str, Any]]] = {}
+        for run_id, rows in self._timeline.items():
+            out[run_id] = [dict(r) for r in sorted(rows, key=lambda r: r["started_at"])]
+        return out
 
     def stats(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -343,7 +354,7 @@ class ReplayBoundary:
         return web.json_response({"mode": "replay", "ready": True, "recording": self._recording.recording_id})
 
     async def _stats_handler(self, _request: web.Request) -> web.Response:
-        if unauthorized := self._unauthorized(_request):
+        if (unauthorized := self._unauthorized(_request)) is not None:
             return unauthorized
         return web.json_response(self.stats())
 
@@ -378,7 +389,7 @@ class ReplayBoundary:
         self._pacing_max_s = max_delay_s
 
     async def _handle(self, request: web.Request) -> web.Response:
-        if unauthorized := self._unauthorized(request):
+        if (unauthorized := self._unauthorized(request)) is not None:
             return unauthorized
         recording_id = request.match_info["recording_id"]
         run_id = request.match_info["run_id"]
@@ -389,6 +400,7 @@ class ReplayBoundary:
         if state is None:
             return _error(404, f"unknown run {run_id!r} in recording {recording_id!r}", kind="unknown_run")
 
+        arrived = time.time()
         body = await request.read()
         summary = await asyncio.to_thread(
             summarize_request, request.method, path, body, request.headers.get("Content-Type")
@@ -399,10 +411,13 @@ class ReplayBoundary:
             self._record_miss(run_id, path, summary, str(exc))
             return _error(409, f"replay miss: {exc}", kind="replay_miss")
 
+        pause_ms = 0.0
         if self._pacing and record.upstream_done_at is not None and record.started_at is not None:
             delay = min(record.upstream_done_at - record.started_at, self._pacing_max_s)
             if delay > 0:
+                t0 = time.monotonic()
                 await asyncio.sleep(delay)
+                pause_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
         blob = await asyncio.to_thread(self._recording.read_response, self._run_map[run_id], record.index)
         if self._relocate:
@@ -425,4 +440,20 @@ class ReplayBoundary:
             headers["Content-Type"] = record.response_content_type
         if record.response_content_encoding:
             headers["Content-Encoding"] = record.response_content_encoding
+        served = time.time()
+        recorded_model_ms = None
+        if record.upstream_done_at is not None and record.started_at is not None:
+            recorded_model_ms = round((record.upstream_done_at - record.started_at) * 1000.0, 2)
+        self._timeline.setdefault(run_id, []).append(
+            {
+                "index": record.index,
+                "started_at": arrived,
+                "served_at": served,
+                "served_ms": round((served - arrived) * 1000.0 - pause_ms, 2),
+                "recorded_model_ms": recorded_model_ms,
+                "pacing_pause_ms": pause_ms,
+                "status": record.response_status,
+                "response_bytes": len(blob),
+            }
+        )
         return web.Response(status=record.response_status, headers=headers, body=blob)

@@ -10,7 +10,17 @@ from pathlib import Path
 from typing import Any
 
 from . import procfs
-from .procfs import parse_cpu_stat, parse_diskstats, parse_loadavg, parse_meminfo, parse_net_dev, parse_self_status
+from .cgroup import ResourceProbe
+from .procfs import (
+    parse_cpu_stat,
+    parse_diskstats,
+    parse_loadavg,
+    parse_meminfo,
+    parse_net_dev,
+    parse_pressure,
+    parse_self_status,
+    parse_vmstat,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,12 +61,23 @@ class SystemSampler:
     logs one warning, so the surrounding run is unaffected.
     """
 
-    def __init__(self, out_path: Path | None, interval_s: float = 1.0) -> None:
+    def __init__(
+        self,
+        out_path: Path | None,
+        interval_s: float = 1.0,
+        *,
+        probe: ResourceProbe | None = None,
+        resource_probe: bool = False,
+    ) -> None:
         if interval_s <= 0:
             raise ValueError(f"interval_s must be positive, got {interval_s}")
         self.out_path = Path(out_path) if out_path is not None else None
         self.interval_s = interval_s
         self.samples: list[dict[str, Any]] = []
+        # Opt-in AgentEnv resource probe (cgroup / slots / firecracker / API).
+        self._probe: ResourceProbe | None = probe if probe is not None else (ResourceProbe() if resource_probe else None)
+        self._probe_raw: list[dict[str, Any]] = []
+        self._last_ts: float | None = None
         self._available = (_PROC / "stat").exists()
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
@@ -95,6 +116,8 @@ class SystemSampler:
             self._fh.flush()
             self._fh.close()
             self._fh = None
+        if self._probe is not None and self.out_path is not None:
+            self._write_probe_files()
 
     async def _loop(self) -> None:
         # First sample establishes the rate baseline; the loop then samples
@@ -125,6 +148,16 @@ class SystemSampler:
             "loadavg": loadavg,
             "self": self_status,
         }
+        psi = {}
+        for kind in ("cpu", "memory", "io"):
+            parsed = parse_pressure(_read(_PROC / "pressure" / kind))
+            if parsed:
+                psi[kind] = parsed
+        if psi:
+            sample["psi"] = psi
+        vmstat = parse_vmstat(_read(_PROC / "vmstat"))
+        if vmstat:
+            sample["vmstat"] = vmstat
         prev = self._prev
         if prev is not None:
             interval = mono - prev.mono

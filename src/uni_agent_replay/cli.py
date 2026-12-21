@@ -14,8 +14,18 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .collector import SystemSampler, build_summary, summarize_samples, summarize_trajectory, write_summary
+from .collector import (
+    SystemSampler,
+    build_comparison,
+    build_summary,
+    comparison_markdown,
+    summarize_samples,
+    summarize_trajectory,
+    write_summary,
+)
 from .collector.aggregate import percentile as _percentile
+from .collector.cgroup import AenvApi, ResourceProbe
+from .collector.trajectory import summarize_dsh_sessions_dir, summarize_replay_timeline
 from .models import Manifest, validate_run_id
 
 
@@ -69,6 +79,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="metrics output dir (default: <recording dir>/metrics)",
     )
+    record.add_argument(
+        "--resource-probe",
+        action="store_true",
+        help="also sample AgentEnv cgroup / firecracker / sandbox API metrics "
+        "(run on the AgentEnv host for meaningful numbers)",
+    )
+    record.add_argument("--cgroup-base", default="/sys/fs/cgroup/aenv", help="AgentEnv parent cgroup path")
+    record.add_argument("--aenv-api-url", default=None, help="AgentEnv control-plane URL (default: env or 127.0.0.1:8000)")
+    record.add_argument("--aenv-api-key", default=None, help="AgentEnv API key (default: env AGENTENV_API_KEY)")
     record.add_argument("--model-name", default=None, help="model name for dataset mode (job files carry their own)")
     record.add_argument("--timeout", type=float, default=None, help="per-run timeout in dataset mode")
     record.add_argument(
@@ -121,6 +140,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="metrics output dir (default: <log-root>/metrics-<recording-id>)",
     )
+    replay.add_argument(
+        "--resource-probe",
+        action="store_true",
+        help="also sample AgentEnv cgroup / firecracker / sandbox API metrics "
+        "(run on the AgentEnv host for meaningful numbers)",
+    )
+    replay.add_argument("--cgroup-base", default="/sys/fs/cgroup/aenv", help="AgentEnv parent cgroup path")
+    replay.add_argument("--aenv-api-url", default=None, help="AgentEnv control-plane URL (default: env or 127.0.0.1:8000)")
+    replay.add_argument("--aenv-api-key", default=None, help="AgentEnv API key (default: env AGENTENV_API_KEY)")
     replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
     replay.add_argument(
         "--pacing",
@@ -133,6 +161,17 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
     verify.add_argument("--report", type=Path, required=True, help="JSON report written by replay --out")
     verify.add_argument("--no-verify", action="store_true", help="skip blob hash verification on load")
+
+    report = sub.add_parser("report", help="compare metrics summaries across experiment tags")
+    report.add_argument("--tags", nargs="+", required=True, help="experiment tags to compare side by side")
+    report.add_argument(
+        "--metrics-root",
+        type=Path,
+        default=None,
+        help="directory holding <tag>/summary.json (default: each tag may be a path to summary.json or a directory)",
+    )
+    report.add_argument("--out", type=Path, default=None, help="write Markdown comparison table to this file")
+    report.add_argument("--format", choices=("json", "markdown"), default="markdown")
 
     selfcheck = sub.add_parser("selfcheck", help="verify record/replay without a real model")
     selfcheck.add_argument("--work-dir", type=Path, default=None)
@@ -236,6 +275,108 @@ def _import_modules(names: list[str]) -> None:
         importlib.import_module(name)
 
 
+
+def _make_sampler(args: argparse.Namespace, metrics_dir: Path) -> SystemSampler:
+    """Build the SystemSampler, enabling the AgentEnv resource probe when asked."""
+    probe = None
+    if getattr(args, "resource_probe", False):
+        api = AenvApi(base_url=getattr(args, "aenv_api_url", None), api_key=getattr(args, "aenv_api_key", None))
+        probe = ResourceProbe(cgroup_base=getattr(args, "cgroup_base", None), api=api)
+    return SystemSampler(metrics_dir / "system.jsonl", args.metrics_interval, probe=probe)
+
+
+
+def _merge_trajectory_detail(
+    mode: str,
+    summary: dict[str, Any],
+    outcomes: list[Any],
+    record_runs_dir: Path | None,
+    *,
+    recording: Any = None,
+) -> dict[str, Any]:
+    """Enrich the outcome-level summary with latency / inter-turn detail.
+
+    Record mode: recompute from the finalized exchange records + response blobs
+    (model latency, TTFT, decode span, inter-turn gap, tokens, tool names).
+    Replay mode: use the boundary serving timeline captured during the run.
+    """
+    from .collector.trajectory import summarize_exchange_records
+
+    timelines = [getattr(o, "timeline", None) or [] for o in outcomes]
+    if mode == "replay":
+        if any(timelines):
+            summary.update(summarize_replay_timeline(timelines))
+        elif recording is not None:
+            # No server timeline (e.g. very old callers): report the recorded model latency only.
+            pass
+        return summary
+    # record mode: walk the recording runs if available
+    per_run: list[dict[str, Any]] = []
+    if record_runs_dir is not None and Path(record_runs_dir).is_dir():
+        for d in sorted(p for p in Path(record_runs_dir).iterdir() if p.is_dir()):
+            ex_path = d / "exchanges.jsonl"
+            if not ex_path.is_file():
+                continue
+            records = []
+            for line in ex_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+            for r in records:
+                idx = r.get("index")
+                if isinstance(idx, int):
+                    cpath = d / "blobs" / f"resp-{idx:06d}.chunks.json"
+                    if cpath.is_file():
+                        try:
+                            r["_chunks"] = json.loads(cpath.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            pass
+
+            def _read_blob(index: int, _d: Path = d) -> bytes:
+                return (_d / "blobs" / f"resp-{index:06d}.bin").read_bytes()
+
+            try:
+                per_run.append(summarize_exchange_records(records, read_blob=_read_blob))
+            except Exception:
+                per_run.append(summarize_exchange_records(records))
+    if per_run:
+        from .collector.trajectory import aggregate_runs
+
+        detail = aggregate_runs("record", per_run)
+        for key in ("model_latency_ms", "model_wall_ms", "ttft_ms", "decode_ms", "inter_turn_gap_ms", "tokens", "tool_call_names", "finish_reasons", "tool_calls_per_turn"):
+            if key in detail:
+                summary[key] = detail[key]
+    return summary
+
+
+async def _cmd_report(args: argparse.Namespace) -> int:
+    tags: dict[str, Path] = {}
+    for tag in args.tags:
+        cand = Path(tag)
+        if cand.is_file():
+            tags[tag] = cand
+            continue
+        if args.metrics_root is not None:
+            tags[tag] = args.metrics_root / tag / "summary.json"
+            continue
+        if cand.is_dir():
+            tags[tag] = cand / "summary.json"
+        else:
+            tags[tag] = cand / "summary.json"
+    cmp = build_comparison(tags)
+    text = json.dumps(cmp, indent=2, ensure_ascii=False, default=str) + "\n" if args.format == "json" else comparison_markdown(cmp)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text, encoding="utf-8")
+        print(f"report: {args.out}")
+    else:
+        print(text, end="")
+    return 0
+
 async def _cmd_record(args: argparse.Namespace) -> int:
     from . import runner
     from .store import RecordingWriter
@@ -264,9 +405,7 @@ async def _cmd_record(args: argparse.Namespace) -> int:
     sampler: SystemSampler | None = None
     async with contextlib.AsyncExitStack() as stack:
         if not args.no_metrics:
-            sampler = await stack.enter_async_context(
-                SystemSampler(metrics_dir / "system.jsonl", args.metrics_interval)
-            )
+            sampler = await stack.enter_async_context(_make_sampler(args, metrics_dir))
         outcomes = await runner.record_runs(
             specs,
             writer=writer,
@@ -310,16 +449,27 @@ async def _cmd_record(args: argparse.Namespace) -> int:
     # stats could count them (cancellation, persistence failure): fail closed.
     manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
     if sampler is not None:
-        write_summary(
-            metrics_dir / "summary.json",
-            build_summary(
+        summary = build_summary(
+            "record",
+            recording_id=recording_id,
+            system=summarize_samples(sampler.samples),
+            trajectory=_merge_trajectory_detail(
                 "record",
-                recording_id=recording_id,
-                system=summarize_samples(sampler.samples),
-                trajectory=summarize_trajectory("record", outcomes, run_summaries=manifest_data.get("runs", [])),
+                summarize_trajectory("record", outcomes, run_summaries=manifest_data.get("runs", [])),
+                outcomes,
+                args.recordings_dir / recording_id / "runs",
             ),
         )
+        resources = sampler.resource_summary()
+        if resources is not None:
+            summary["resources"] = resources
+        dsh = summarize_dsh_sessions_dir(args.log_root)
+        if dsh.get("files"):
+            summary["trajectory"]["dsh_sessions"] = {k: v for k, v in dsh.items() if k != "sessions"}
+        write_summary(metrics_dir / "summary.json", summary)
         print(f"metrics: {metrics_dir} ({len(sampler.samples)} samples)")
+        if resources is not None:
+            print(f"resources: cgroup_samples={resources.get('samples')} sandboxes={len(resources.get('sandboxes') or [])}")
     if not manifest_data.get("complete"):
         print(
             "ERROR: the recording is marked incomplete (lost or half-persisted exchanges); it cannot be replayed",
@@ -343,9 +493,7 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
     sampler: SystemSampler | None = None
     async with contextlib.AsyncExitStack() as stack:
         if not args.no_metrics:
-            sampler = await stack.enter_async_context(
-                SystemSampler(metrics_dir / "system.jsonl", args.metrics_interval)
-            )
+            sampler = await stack.enter_async_context(_make_sampler(args, metrics_dir))
         outcomes, run_map = await runner.replay_runs(
             recording,
             run_ids=args.runs,
@@ -399,12 +547,25 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         "p99_wall_s": _percentile(walls, 0.99),
     }
     if sampler is not None:
+        trajectory = _merge_trajectory_detail(
+            "replay",
+            summarize_trajectory("replay", outcomes),
+            outcomes,
+            None,
+            recording=recording,
+        )
         report["metrics"] = build_summary(
             "replay",
             recording_id=recording.recording_id,
             system=summarize_samples(sampler.samples),
-            trajectory=summarize_trajectory("replay", outcomes),
+            trajectory=trajectory,
         )
+        resources = sampler.resource_summary()
+        if resources is not None:
+            report["metrics"]["resources"] = resources
+        dsh = summarize_dsh_sessions_dir(args.log_root)
+        if dsh.get("files"):
+            trajectory["dsh_sessions"] = {k: v for k, v in dsh.items() if k != "sessions"}
         write_summary(metrics_dir / "summary.json", report["metrics"])
         print(f"metrics: {metrics_dir} ({len(sampler.samples)} samples)")
 
@@ -491,4 +652,6 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_selfcheck(args))
     if args.command == "verify":
         return asyncio.run(_cmd_verify(args))
+    if args.command == "report":
+        return asyncio.run(_cmd_report(args))
     return 2

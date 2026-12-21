@@ -123,6 +123,73 @@ def uni_agent_commit() -> str | None:
     return None
 
 
+_DSH_SESSIONS_GLOB = "/tmp/dsh-home/sessions/*/*/session.jsonl"
+
+
+class _TraceCollectingSandbox:
+    """Async-CM proxy that downloads DSH session logs before the sandbox stops.
+
+    The plugin must not modify uni-agent, so it wraps the sandbox produced by
+    ``task.build_sandbox()`` on the instance: every attribute delegates to the
+    real sandbox, and ``__aexit__`` copies plaintext DSH ``session.jsonl``
+    traces into the run log directory right before teardown.
+    """
+
+    def __init__(self, sandbox: Any, dest_dir: Path) -> None:
+        self._sandbox = sandbox
+        self._dest_dir = dest_dir
+
+    async def __aenter__(self) -> Any:
+        await self._sandbox.__aenter__()
+        return self._sandbox
+
+    async def __aexit__(self, *exc: Any) -> Any:
+        try:
+            await _collect_dsh_sessions(self._sandbox, self._dest_dir)
+        except Exception:  # telemetry must never fail the episode
+            logger.debug("could not collect DSH session logs", exc_info=True)
+        return await self._sandbox.__aexit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sandbox, name)
+
+
+async def _collect_dsh_sessions(sandbox: Any, dest_dir: Path) -> None:
+    """Copy ``/tmp/dsh-home/sessions/*/*/session.jsonl`` out of the sandbox."""
+    script = (
+        "for f in " + _DSH_SESSIONS_GLOB + "; do "
+        '[ -f "$f" ] || continue; '
+        "printf '\\n@@DSH_FILE@@%s\\n' \"$f\"; cat \"$f\"; done"
+    )
+    result = await sandbox.exec_shell(script, timeout=60)
+    out = getattr(result, "stdout", "") or ""
+    marker = "@@DSH_FILE@@"
+    if marker not in out:
+        return
+    parts = out.split(marker)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for part in parts[1:]:
+        header, _, body = part.partition("\n")
+        path = header.strip()
+        if not path or not body.strip():
+            continue
+        name = "__".join(p for p in path.split("/") if p and p not in ("tmp", "dsh-home", "sessions"))
+        target = dest_dir / (name if name.endswith(".jsonl") else name + ".session.jsonl")
+        if not target.name.endswith(".jsonl"):
+            target = dest_dir / (target.name + ".session.jsonl")
+        target.write_text(body, encoding="utf-8")
+
+
+def _install_trace_collector(task: Any, dest_dir: Path) -> None:
+    """Wrap ``task.build_sandbox`` so DSH session logs are saved before teardown."""
+    original = task.build_sandbox
+
+    def _build_sandbox() -> Any:
+        return _TraceCollectingSandbox(original(), dest_dir)
+
+    task.build_sandbox = _build_sandbox
+
+
 async def run_spec(
     spec: RunSpec, *, base_url: str, log_root: Path | None, api_key: str = API_KEY_PLACEHOLDER
 ) -> RunOutcome:
@@ -149,6 +216,11 @@ async def run_spec(
         async with sample_logging(spec.run_id, log_path):
             resolved = TaskConfigResolver().resolve(spec.task_config, runtime_model=runtime_model)
             task = get_task(resolved)
+            if log_root is not None:
+                try:
+                    _install_trace_collector(task, Path(log_root) / spec.run_id / "dsh_sessions")
+                except Exception:
+                    logger.debug("could not wrap build_sandbox for trace collection", exc_info=True)
             if spec.timeout_s is None:
                 result = await task.run()
             else:
@@ -316,6 +388,9 @@ async def replay_runs(
 
     try:
         outcomes = await _gather(specs, _run_one)
+        timing = boundary.timing()
+        for outcome in outcomes:
+            outcome.timeline = timing.get(outcome.run_id, [])
         return outcomes, run_map
     finally:
         await boundary.stop()
