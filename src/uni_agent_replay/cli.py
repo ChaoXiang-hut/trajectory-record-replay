@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib
 import json
 import os
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .collector import SystemSampler, build_summary, summarize_samples, summarize_trajectory, write_summary
+from .collector.aggregate import percentile as _percentile
 from .models import Manifest, validate_run_id
 
 
@@ -54,6 +57,18 @@ def build_parser() -> argparse.ArgumentParser:
         "auto-detected from agentenv sandbox_kwargs.proxy_port when omitted",
     )
     record.add_argument("--upstream-timeout", type=float, default=600.0)
+    record.add_argument(
+        "--no-metrics",
+        action="store_true",
+        help="disable system metrics collection (on by default)",
+    )
+    record.add_argument("--metrics-interval", type=float, default=1.0, help="system metrics sampling interval (s)")
+    record.add_argument(
+        "--metrics-dir",
+        type=Path,
+        default=None,
+        help="metrics output dir (default: <recording dir>/metrics)",
+    )
     record.add_argument("--model-name", default=None, help="model name for dataset mode (job files carry their own)")
     record.add_argument("--timeout", type=float, default=None, help="per-run timeout in dataset mode")
     record.add_argument(
@@ -98,6 +113,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="shared bearer token agents use against the boundary (env UNI_REPLAY_BOUNDARY_TOKEN)",
     )
     replay.add_argument("--no-verify", action="store_true", help="skip blob hash verification on load")
+    replay.add_argument("--no-metrics", action="store_true", help="disable system metrics collection (on by default)")
+    replay.add_argument("--metrics-interval", type=float, default=1.0, help="system metrics sampling interval (s)")
+    replay.add_argument(
+        "--metrics-dir",
+        type=Path,
+        default=None,
+        help="metrics output dir (default: <log-root>/metrics-<recording-id>)",
+    )
     replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
     replay.add_argument(
         "--pacing",
@@ -213,14 +236,6 @@ def _import_modules(names: list[str]) -> None:
         importlib.import_module(name)
 
 
-def _percentile(values: list[float], fraction: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
-    return ordered[index]
-
-
 async def _cmd_record(args: argparse.Namespace) -> int:
     from . import runner
     from .store import RecordingWriter
@@ -245,21 +260,28 @@ async def _cmd_record(args: argparse.Namespace) -> int:
         writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
     except FileExistsError as exc:
         raise SystemExit(f"ERROR: {exc}; use a different --recording-id or remove the old directory") from exc
-    outcomes = await runner.record_runs(
-        specs,
-        writer=writer,
-        upstream_base=args.upstream,
-        auth_token=os.environ.get("UNI_REPLAY_UPSTREAM_TOKEN"),
-        boundary_token=args.boundary_token,
-        host=args.host,
-        port=args.port,
-        log_root=args.log_root,
-        concurrency=args.concurrency,
-        upstream_timeout=args.upstream_timeout,
-        run_notes={"imports": job["imports"]},
-        agent_host=args.agent_host,
-        agent_port=args.agent_port,
-    )
+    metrics_dir = args.metrics_dir or (args.recordings_dir / recording_id / "metrics")
+    sampler: SystemSampler | None = None
+    async with contextlib.AsyncExitStack() as stack:
+        if not args.no_metrics:
+            sampler = await stack.enter_async_context(
+                SystemSampler(metrics_dir / "system.jsonl", args.metrics_interval)
+            )
+        outcomes = await runner.record_runs(
+            specs,
+            writer=writer,
+            upstream_base=args.upstream,
+            auth_token=os.environ.get("UNI_REPLAY_UPSTREAM_TOKEN"),
+            boundary_token=args.boundary_token,
+            host=args.host,
+            port=args.port,
+            log_root=args.log_root,
+            concurrency=args.concurrency,
+            upstream_timeout=args.upstream_timeout,
+            run_notes={"imports": job["imports"]},
+            agent_host=args.agent_host,
+            agent_port=args.agent_port,
+        )
     manifest_path = writer.finalize({outcome.run_id: outcome for outcome in outcomes})
 
     print(f"recording: {manifest_path}")
@@ -286,7 +308,19 @@ async def _cmd_record(args: argparse.Namespace) -> int:
         return 1
     # Manifest-level completeness covers exchanges that were lost before the
     # stats could count them (cancellation, persistence failure): fail closed.
-    if not json.loads(manifest_path.read_text(encoding="utf-8")).get("complete"):
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if sampler is not None:
+        write_summary(
+            metrics_dir / "summary.json",
+            build_summary(
+                "record",
+                recording_id=recording_id,
+                system=summarize_samples(sampler.samples),
+                trajectory=summarize_trajectory("record", outcomes, run_summaries=manifest_data.get("runs", [])),
+            ),
+        )
+        print(f"metrics: {metrics_dir} ({len(sampler.samples)} samples)")
+    if not manifest_data.get("complete"):
         print(
             "ERROR: the recording is marked incomplete (lost or half-persisted exchanges); it cannot be replayed",
             file=sys.stderr,
@@ -305,21 +339,28 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
     for run_id in recording.run_ids():
         _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
 
-    outcomes, run_map = await runner.replay_runs(
-        recording,
-        run_ids=args.runs,
-        replicas=args.replicas,
-        host=args.host,
-        port=args.port,
-        log_root=args.log_root,
-        concurrency=args.concurrency,
-        timeout_s=args.timeout,
-        boundary_token=args.boundary_token,
-        agent_host=args.agent_host,
-        agent_port=args.agent_port,
-        pacing=args.pacing,
-        relocate=dict(pair.split(":", 1) for pair in args.relocate or []),
-    )
+    metrics_dir = args.metrics_dir or (args.log_root / f"metrics-{args.recording_id}")
+    sampler: SystemSampler | None = None
+    async with contextlib.AsyncExitStack() as stack:
+        if not args.no_metrics:
+            sampler = await stack.enter_async_context(
+                SystemSampler(metrics_dir / "system.jsonl", args.metrics_interval)
+            )
+        outcomes, run_map = await runner.replay_runs(
+            recording,
+            run_ids=args.runs,
+            replicas=args.replicas,
+            host=args.host,
+            port=args.port,
+            log_root=args.log_root,
+            concurrency=args.concurrency,
+            timeout_s=args.timeout,
+            boundary_token=args.boundary_token,
+            agent_host=args.agent_host,
+            agent_port=args.agent_port,
+            pacing=args.pacing,
+            relocate=dict(pair.split(":", 1) for pair in args.relocate or []),
+        )
 
     report: dict[str, Any] = {
         "recording_id": recording.recording_id,
@@ -357,6 +398,15 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         "p95_wall_s": _percentile(walls, 0.95),
         "p99_wall_s": _percentile(walls, 0.99),
     }
+    if sampler is not None:
+        report["metrics"] = build_summary(
+            "replay",
+            recording_id=recording.recording_id,
+            system=summarize_samples(sampler.samples),
+            trajectory=summarize_trajectory("replay", outcomes),
+        )
+        write_summary(metrics_dir / "summary.json", report["metrics"])
+        print(f"metrics: {metrics_dir} ({len(sampler.samples)} samples)")
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
