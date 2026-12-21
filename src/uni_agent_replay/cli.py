@@ -611,6 +611,7 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
                 "total": (outcome.boundary_stats or {}).get("total", 0),
                 "remaining": (outcome.boundary_stats or {}).get("remaining", 0),
                 "misses": (outcome.boundary_stats or {}).get("misses", 0),
+                "skipped_retries": (outcome.boundary_stats or {}).get("skipped_retries", 0),
                 "error": outcome.error,
                 "wall_s": outcome.wall_s,
                 "extra_info": outcome.extra_info,
