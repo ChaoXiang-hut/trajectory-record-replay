@@ -39,8 +39,7 @@ from uni_agent_replay.collector.trajectory import (
 )
 
 PSI_FIXTURE = (
-    "some avg10=1.50 avg60=0.80 avg300=0.25 total=123456\n"
-    "full avg10=0.30 avg60=0.10 avg300=0.05 total=65432\n"
+    "some avg10=1.50 avg60=0.80 avg300=0.25 total=123456\nfull avg10=0.30 avg60=0.10 avg300=0.05 total=65432\n"
 )
 VMSTAT_FIXTURE = "oom_kill 2\npgmajfault 44\npgfault 9999\nnr_free_pages 555\nother 1\n"
 CPU_STAT_FIXTURE = (
@@ -165,25 +164,53 @@ def test_summarize_exchange_records_timing_tokens_and_gaps() -> None:
         lines = []
         if tool:
             lines.append(
-                "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": tool}}]}}]})
+                "data: "
+                + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": tool}}]}}]})
             )
-        lines.append("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "tool_calls" if tool else "stop"}]}))
-        lines.append("data: " + json.dumps({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
-                                                                       "prompt_tokens_details": {"cached_tokens": 5},
-                                                                       "completion_tokens_details": {"reasoning_tokens": 7}}}))
+        lines.append(
+            "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "tool_calls" if tool else "stop"}]})
+        )
+        lines.append(
+            "data: "
+            + json.dumps(
+                {
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": prompt,
+                        "completion_tokens": completion,
+                        "prompt_tokens_details": {"cached_tokens": 5},
+                        "completion_tokens_details": {"reasoning_tokens": 7},
+                    },
+                }
+            )
+        )
         lines.append("data: [DONE]")
         return ("\n\n".join(lines) + "\n\n").encode()
 
     records = [
         {
-            "index": 0, "response_status": 200, "complete": True, "request_bytes": 10, "response_bytes": 100,
-            "chunk_count": 3, "started_at": 100.0, "upstream_started_at": 100.1, "upstream_done_at": 102.1,
+            "index": 0,
+            "response_status": 200,
+            "complete": True,
+            "request_bytes": 10,
+            "response_bytes": 100,
+            "chunk_count": 3,
+            "started_at": 100.0,
+            "upstream_started_at": 100.1,
+            "upstream_done_at": 102.1,
             "upstream_started_mono_ns": 1_000_000_000,
             "_chunks": [{"m": 1_100_000_000}, {"m": 1_500_000_000}, {"m": 2_100_000_000}],
         },
         {
-            "index": 1, "response_status": 200, "complete": True, "request_bytes": 20, "response_bytes": 200,
-            "chunk_count": 1, "started_at": 105.0, "upstream_started_at": 105.1, "upstream_done_at": 106.1,
+            "index": 1,
+            "response_status": 200,
+            "complete": True,
+            "request_bytes": 20,
+            "response_bytes": 200,
+            "chunk_count": 1,
+            "started_at": 105.0,
+            "upstream_started_at": 105.1,
+            "upstream_done_at": 106.1,
             "upstream_started_mono_ns": 5_000_000_000,
             "_chunks": [{"m": 5_200_000_000}],
         },
@@ -208,8 +235,10 @@ def test_decode_usage_and_tool_calls_from_json_completion() -> None:
     body = json.dumps(
         {
             "choices": [
-                {"finish_reason": "stop", "message": {"role": "assistant", "content": "hi",
-                                                      "tool_calls": [{"function": {"name": "submit"}}]}}
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "hi", "tool_calls": [{"function": {"name": "submit"}}]},
+                }
             ],
             "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
         }
@@ -221,8 +250,22 @@ def test_decode_usage_and_tool_calls_from_json_completion() -> None:
 
 def test_summarize_replay_timeline_gaps() -> None:
     timeline = [
-        {"index": 0, "started_at": 10.0, "served_at": 10.5, "served_ms": 500.0, "pacing_pause_ms": 0.0, "recorded_model_ms": 400.0},
-        {"index": 1, "started_at": 13.0, "served_at": 13.2, "served_ms": 200.0, "pacing_pause_ms": 100.0, "recorded_model_ms": 150.0},
+        {
+            "index": 0,
+            "started_at": 10.0,
+            "served_at": 10.5,
+            "served_ms": 500.0,
+            "pacing_pause_ms": 0.0,
+            "recorded_model_ms": 400.0,
+        },
+        {
+            "index": 1,
+            "started_at": 13.0,
+            "served_at": 13.2,
+            "served_ms": 200.0,
+            "pacing_pause_ms": 100.0,
+            "recorded_model_ms": 150.0,
+        },
     ]
     out = summarize_replay_timeline([timeline])
     assert out["replay_model_ms"]["n"] == 2
@@ -235,7 +278,11 @@ def test_parse_session_jsonl_and_dir(tmp_path) -> None:
     events = [
         {"type": "step/start", "time": 1000, "data": {"step": 1}},
         {"type": "tool/call", "time": 1100, "data": {"callId": "c1", "name": "bash"}},
-        {"type": "tool/result", "time": 1600, "data": {"step": 1, "message": {"source": {"callId": "c1"}, "content": [{"isError": False}]}}},
+        {
+            "type": "tool/result",
+            "time": 1600,
+            "data": {"step": 1, "message": {"source": {"callId": "c1"}, "content": [{"isError": False}]}},
+        },
         {"type": "step/end", "time": 2000, "data": {"step": 1}},
         {"type": "assistant/message", "time": 1700, "data": {}},
     ]
@@ -256,27 +303,63 @@ def test_summarize_resources_and_comparison(tmp_path) -> None:
     rows = [
         {
             "ts": 1.0,
-            "cgroup": {"cpu_cores": 2.0, "memory_current_bytes": 1000, "memory_peak_bytes": 2000,
-                       "swap_current_bytes": 10, "throttle_pct_delta": 5.0, "cpu_stat": {"nr_throttled": 3},
-                       "memory_events": {"oom_kill": 0}, "cpu_max": {"cores": 10.0}, "memory_max_bytes": 10_000},
+            "cgroup": {
+                "cpu_cores": 2.0,
+                "memory_current_bytes": 1000,
+                "memory_peak_bytes": 2000,
+                "swap_current_bytes": 10,
+                "throttle_pct_delta": 5.0,
+                "cpu_stat": {"nr_throttled": 3},
+                "memory_events": {"oom_kill": 0},
+                "cpu_max": {"cores": 10.0},
+                "memory_max_bytes": 10_000,
+            },
             "fc": {"count": 2, "rss_bytes": 4000, "pss_bytes": 2000, "cpu_cores": 0.5, "pss_to_rss_ratio": 0.5},
-            "slot_count": 2, "slot_cpu_cores_sum": 0.4,
-            "slots": [{"slot": "firecracker-slot-0", "cpu_nr_throttled": 1, "cpu_throttled_usec": 100,
-                       "memory_current_bytes": 800, "memory_events": {"oom_kill": 0}}],
-            "sandbox_count": 2, "allocated_vcpu": 4, "allocated_mem_mb": 8192,
+            "slot_count": 2,
+            "slot_cpu_cores_sum": 0.4,
+            "slots": [
+                {
+                    "slot": "firecracker-slot-0",
+                    "cpu_nr_throttled": 1,
+                    "cpu_throttled_usec": 100,
+                    "memory_current_bytes": 800,
+                    "memory_events": {"oom_kill": 0},
+                }
+            ],
+            "sandbox_count": 2,
+            "allocated_vcpu": 4,
+            "allocated_mem_mb": 8192,
             "oversub": {"cpu_ratio": 0.4, "mem_declared_ratio": 0.8},
             "numa": {"nodes": {"node0": {"MemUsed": 123}}},
         },
         {
             "ts": 2.0,
-            "cgroup": {"cpu_cores": 4.0, "memory_current_bytes": 3000, "memory_peak_bytes": 4000,
-                       "swap_current_bytes": 20, "throttle_pct_delta": 15.0, "cpu_stat": {"nr_throttled": 9},
-                       "memory_events": {"oom_kill": 1}, "cpu_max": {"cores": 10.0}, "memory_max_bytes": 10_000},
+            "cgroup": {
+                "cpu_cores": 4.0,
+                "memory_current_bytes": 3000,
+                "memory_peak_bytes": 4000,
+                "swap_current_bytes": 20,
+                "throttle_pct_delta": 15.0,
+                "cpu_stat": {"nr_throttled": 9},
+                "memory_events": {"oom_kill": 1},
+                "cpu_max": {"cores": 10.0},
+                "memory_max_bytes": 10_000,
+            },
             "fc": {"count": 3, "rss_bytes": 6000, "pss_bytes": 3000, "cpu_cores": 1.5, "pss_to_rss_ratio": 0.5},
-            "slot_count": 1, "slot_cpu_cores_sum": 0.9,
-            "slots": [{"slot": "firecracker-slot-1", "cpu_nr_throttled": 7, "cpu_throttled_usec": 900,
-                       "memory_current_bytes": 1200, "memory_events": {"oom_kill": 1}}],
-            "sandbox_count": 3, "allocated_vcpu": 6, "allocated_mem_mb": 12288,
+            "slot_count": 1,
+            "slot_cpu_cores_sum": 0.9,
+            "slots": [
+                {
+                    "slot": "firecracker-slot-1",
+                    "cpu_nr_throttled": 7,
+                    "cpu_throttled_usec": 900,
+                    "memory_current_bytes": 1200,
+                    "memory_events": {"oom_kill": 1},
+                }
+            ],
+            "sandbox_count": 3,
+            "allocated_vcpu": 6,
+            "allocated_mem_mb": 12288,
             "oversub": {"cpu_ratio": 0.6, "mem_declared_ratio": 1.2},
             "numa": {"nodes": {"node0": {"MemUsed": 456}}},
         },
@@ -295,13 +378,27 @@ def test_summarize_resources_and_comparison(tmp_path) -> None:
     tag_dir.mkdir()
     summary = {
         "mode": "replay",
-        "system": {"sample_count": 2, "metrics": {"cpu.total": {"mean": 12.0, "p95": 30.0}, "psi.memory.some_avg60": {"max": 4.5},
-                                                   "vmstat.oom_kill": {"delta_total": 1}}},
+        "system": {
+            "sample_count": 2,
+            "metrics": {
+                "cpu.total": {"mean": 12.0, "p95": 30.0},
+                "psi.memory.some_avg60": {"max": 4.5},
+                "vmstat.oom_kill": {"delta_total": 1},
+            },
+        },
         "resources": res,
-        "trajectory": {"runs": 2, "succeeded": 2, "failed": 0, "wall_s": {"p95": 12.5}, "exchanges_total": 10,
-                       "replay_misses": 0, "reward_rate": 0.5, "finished_rate": 1.0,
-                       "inter_turn_gap_ms": {"p50": 100.0, "p95": 200.0, "p99": 300.0},
-                       "tool_time_ms": {"p50": 50.0, "p95": 80.0, "p99": 90.0}},
+        "trajectory": {
+            "runs": 2,
+            "succeeded": 2,
+            "failed": 0,
+            "wall_s": {"p95": 12.5},
+            "exchanges_total": 10,
+            "replay_misses": 0,
+            "reward_rate": 0.5,
+            "finished_rate": 1.0,
+            "inter_turn_gap_ms": {"p50": 100.0, "p95": 200.0, "p99": 300.0},
+            "tool_time_ms": {"p50": 50.0, "p95": 80.0, "p99": 90.0},
+        },
     }
     (tag_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
     cmp = build_comparison({"a": tag_dir / "summary.json", "b": tmp_path / "missing.json"})
@@ -322,10 +419,16 @@ def test_comparison_row_flattens_missing_fields() -> None:
 
 def test_aggregate_runs_pools_distributions() -> None:
     runs = [
-        {"exchanges": 1, "tokens": {"prompt": 10, "completion": 5}, "per_exchange": [{"model_ms": 100.0, "ttft_ms": 30.0,
-                                                                                    "inter_turn_gap_ms": 20.0}]},
-        {"exchanges": 1, "tokens": {"prompt": 20, "completion": 5}, "per_exchange": [{"model_ms": 300.0, "ttft_ms": 50.0,
-                                                                                    "inter_turn_gap_ms": 40.0}]},
+        {
+            "exchanges": 1,
+            "tokens": {"prompt": 10, "completion": 5},
+            "per_exchange": [{"model_ms": 100.0, "ttft_ms": 30.0, "inter_turn_gap_ms": 20.0}],
+        },
+        {
+            "exchanges": 1,
+            "tokens": {"prompt": 20, "completion": 5},
+            "per_exchange": [{"model_ms": 300.0, "ttft_ms": 50.0, "inter_turn_gap_ms": 40.0}],
+        },
     ]
     agg = aggregate_runs("replay", runs)
     assert agg["runs"] == 2 and agg["exchanges"] == 2
@@ -351,7 +454,9 @@ def test_replay_boundary_records_serving_timeline(tmp_path) -> None:
     async def record():
         writer = RecordingWriter(tmp_path, "rec-t", Manifest.new("rec-t", uni_agent_commit=None, plugin_version="t"))
         writer.begin_run(RunMeta(run_id="r1", created_at=now_iso(), task_config={}))
-        fake = FakeUpstream([{"kind": "json", "body": chat_response("a")}, {"kind": "json", "body": chat_response("b")}])
+        fake = FakeUpstream(
+            [{"kind": "json", "body": chat_response("a")}, {"kind": "json", "body": chat_response("b")}]
+        )
         fake_base = await fake.start()
         boundary = RecordBoundary(writer, f"{fake_base}/v1")
         base = await boundary.start()

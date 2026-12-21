@@ -159,7 +159,7 @@ async def _collect_dsh_sessions(sandbox: Any, dest_dir: Path) -> None:
     script = (
         "for f in " + _DSH_SESSIONS_GLOB + "; do "
         '[ -f "$f" ] || continue; '
-        "printf '\\n@@DSH_FILE@@%s\\n' \"$f\"; cat \"$f\"; done"
+        'printf \'\\n@@DSH_FILE@@%s\\n\' "$f"; cat "$f"; done'
     )
     result = await sandbox.exec_shell(script, timeout=60)
     out = getattr(result, "stdout", "") or ""

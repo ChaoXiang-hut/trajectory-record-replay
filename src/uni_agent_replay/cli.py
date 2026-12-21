@@ -86,7 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
         "(run on the AgentEnv host for meaningful numbers)",
     )
     record.add_argument("--cgroup-base", default="/sys/fs/cgroup/aenv", help="AgentEnv parent cgroup path")
-    record.add_argument("--aenv-api-url", default=None, help="AgentEnv control-plane URL (default: env or 127.0.0.1:8000)")
+    record.add_argument(
+        "--aenv-api-url", default=None, help="AgentEnv control-plane URL (default: env or 127.0.0.1:8000)"
+    )
     record.add_argument("--aenv-api-key", default=None, help="AgentEnv API key (default: env AGENTENV_API_KEY)")
     record.add_argument("--model-name", default=None, help="model name for dataset mode (job files carry their own)")
     record.add_argument("--timeout", type=float, default=None, help="per-run timeout in dataset mode")
@@ -147,7 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
         "(run on the AgentEnv host for meaningful numbers)",
     )
     replay.add_argument("--cgroup-base", default="/sys/fs/cgroup/aenv", help="AgentEnv parent cgroup path")
-    replay.add_argument("--aenv-api-url", default=None, help="AgentEnv control-plane URL (default: env or 127.0.0.1:8000)")
+    replay.add_argument(
+        "--aenv-api-url", default=None, help="AgentEnv control-plane URL (default: env or 127.0.0.1:8000)"
+    )
     replay.add_argument("--aenv-api-key", default=None, help="AgentEnv API key (default: env AGENTENV_API_KEY)")
     replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
     replay.add_argument(
@@ -275,7 +279,6 @@ def _import_modules(names: list[str]) -> None:
         importlib.import_module(name)
 
 
-
 def _make_sampler(args: argparse.Namespace, metrics_dir: Path) -> SystemSampler:
     """Build the SystemSampler, enabling the AgentEnv resource probe when asked."""
     probe = None
@@ -283,7 +286,6 @@ def _make_sampler(args: argparse.Namespace, metrics_dir: Path) -> SystemSampler:
         api = AenvApi(base_url=getattr(args, "aenv_api_url", None), api_key=getattr(args, "aenv_api_key", None))
         probe = ResourceProbe(cgroup_base=getattr(args, "cgroup_base", None), api=api)
     return SystemSampler(metrics_dir / "system.jsonl", args.metrics_interval, probe=probe)
-
 
 
 def _merge_trajectory_detail(
@@ -347,7 +349,17 @@ def _merge_trajectory_detail(
         from .collector.trajectory import aggregate_runs
 
         detail = aggregate_runs("record", per_run)
-        for key in ("model_latency_ms", "model_wall_ms", "ttft_ms", "decode_ms", "inter_turn_gap_ms", "tokens", "tool_call_names", "finish_reasons", "tool_calls_per_turn"):
+        for key in (
+            "model_latency_ms",
+            "model_wall_ms",
+            "ttft_ms",
+            "decode_ms",
+            "inter_turn_gap_ms",
+            "tokens",
+            "tool_call_names",
+            "finish_reasons",
+            "tool_calls_per_turn",
+        ):
             if key in detail:
                 summary[key] = detail[key]
     return summary
@@ -368,7 +380,11 @@ async def _cmd_report(args: argparse.Namespace) -> int:
         else:
             tags[tag] = cand / "summary.json"
     cmp = build_comparison(tags)
-    text = json.dumps(cmp, indent=2, ensure_ascii=False, default=str) + "\n" if args.format == "json" else comparison_markdown(cmp)
+    text = (
+        json.dumps(cmp, indent=2, ensure_ascii=False, default=str) + "\n"
+        if args.format == "json"
+        else comparison_markdown(cmp)
+    )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text, encoding="utf-8")
@@ -376,6 +392,7 @@ async def _cmd_report(args: argparse.Namespace) -> int:
     else:
         print(text, end="")
     return 0
+
 
 async def _cmd_record(args: argparse.Namespace) -> int:
     from . import runner
@@ -469,7 +486,9 @@ async def _cmd_record(args: argparse.Namespace) -> int:
         write_summary(metrics_dir / "summary.json", summary)
         print(f"metrics: {metrics_dir} ({len(sampler.samples)} samples)")
         if resources is not None:
-            print(f"resources: cgroup_samples={resources.get('samples')} sandboxes={len(resources.get('sandboxes') or [])}")
+            print(
+                f"resources: cgroup_samples={resources.get('samples')} sandboxes={len(resources.get('sandboxes') or [])}"
+            )
     if not manifest_data.get("complete"):
         print(
             "ERROR: the recording is marked incomplete (lost or half-persisted exchanges); it cannot be replayed",

@@ -153,9 +153,7 @@ def parse_cgroup_stat(
         d_throttled = cpu.get("nr_throttled", 0) - prev_cpu_stat.get("nr_throttled", 0)
         out["nr_periods_delta"] = max(0, d_periods)
         out["nr_throttled_delta"] = max(0, d_throttled)
-        out["throttled_usec_delta"] = max(
-            0, cpu.get("throttled_usec", 0) - prev_cpu_stat.get("throttled_usec", 0)
-        )
+        out["throttled_usec_delta"] = max(0, cpu.get("throttled_usec", 0) - prev_cpu_stat.get("throttled_usec", 0))
         out["throttle_pct_delta"] = round(100.0 * max(0, d_throttled) / d_periods, 2) if d_periods > 0 else 0.0
         if "oom_kill" in events and "oom_kill" in (memory_events or ""):
             out["memory_events_oom_kill"] = events.get("oom_kill", 0)
@@ -256,7 +254,9 @@ def read_firecracker_procs(proc_root: str = "/proc") -> list[dict[str, Any]]:
             pass
         cgroup = _read(os.path.join(proc_root, str(pid), "cgroup"))
         slot = cgroup.strip().rsplit("/", 1)[-1].rsplit(":", 1)[-1].strip() if cgroup else ""
-        out.append({"pid": pid, "slot": slot, "rss_bytes": rss_kb * 1024, "pss_bytes": pss_kb * 1024, "cpu_jiffies": jiffies})
+        out.append(
+            {"pid": pid, "slot": slot, "rss_bytes": rss_kb * 1024, "pss_bytes": pss_kb * 1024, "cpu_jiffies": jiffies}
+        )
     return out
 
 
@@ -498,11 +498,13 @@ class ResourceProbe:
             out["slot_count"] = len(slots)
             out["slot_cpu_cores_sum"] = round(sum(slot_cores.values()), 3)
             out["slots"] = [
-                {**{k: v for k, v in s.items() if k != "cpu_stat"},
-                 "cpu_cores": slot_cores.get(s["slot"]),
-                 "cpu_nr_throttled": (s.get("cpu_stat") or {}).get("nr_throttled"),
-                 "cpu_throttled_usec": (s.get("cpu_stat") or {}).get("throttled_usec"),
-                 "cpu_nr_periods": (s.get("cpu_stat") or {}).get("nr_periods")}
+                {
+                    **{k: v for k, v in s.items() if k != "cpu_stat"},
+                    "cpu_cores": slot_cores.get(s["slot"]),
+                    "cpu_nr_throttled": (s.get("cpu_stat") or {}).get("nr_throttled"),
+                    "cpu_throttled_usec": (s.get("cpu_stat") or {}).get("throttled_usec"),
+                    "cpu_nr_periods": (s.get("cpu_stat") or {}).get("nr_periods"),
+                }
                 for s in slots
             ]
         if self.include_fc:
@@ -538,7 +540,13 @@ class ResourceProbe:
                 if not isinstance(sid, str) or not sid:
                     continue
                 seen = self._sandbox_seen.setdefault(
-                    sid, {"first_seen": ts, "alias": r.get("alias"), "cpu_count": r.get("cpu_count"), "memory_mb": r.get("memory_mb")}
+                    sid,
+                    {
+                        "first_seen": ts,
+                        "alias": r.get("alias"),
+                        "cpu_count": r.get("cpu_count"),
+                        "memory_mb": r.get("memory_mb"),
+                    },
                 )
                 seen["last_seen"] = ts
                 g = r.get("guest") or {}

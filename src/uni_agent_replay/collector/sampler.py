@@ -75,7 +75,9 @@ class SystemSampler:
         self.interval_s = interval_s
         self.samples: list[dict[str, Any]] = []
         # Opt-in AgentEnv resource probe (cgroup / slots / firecracker / API).
-        self._probe: ResourceProbe | None = probe if probe is not None else (ResourceProbe() if resource_probe else None)
+        self._probe: ResourceProbe | None = (
+            probe if probe is not None else (ResourceProbe() if resource_probe else None)
+        )
         self._probe_raw: list[dict[str, Any]] = []
         self._last_ts: float | None = None
         self._available = (_PROC / "stat").exists()
