@@ -104,7 +104,7 @@ class SystemSampler:
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
                 break
-            except TimeoutError:
+            except asyncio.TimeoutError:  # distinct from TimeoutError on 3.10, unified on 3.11+
                 self._record(await asyncio.to_thread(self._read_sample))
 
     # --- one sample ---
