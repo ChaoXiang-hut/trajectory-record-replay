@@ -473,3 +473,32 @@ def test_store_finalize_writes_attempt_retry(tmp_path) -> None:
     rows = [json.loads(line) for line in lines if line.strip()]
     assert rows[0]["retry"] is True and rows[0]["attempt"] == 1
     assert rows[1]["retry"] is False and rows[1]["attempt"] == 2
+
+
+def test_merge_metrics_replaces_system_and_resources(tmp_path) -> None:
+    import asyncio
+    import json
+
+    from uni_agent_replay.cli import _cmd_merge_metrics
+
+    xc_dir = tmp_path / "xc_metrics"
+    xc_dir.mkdir()
+    summary = {"mode": "record", "system": {"sample_count": 2, "metrics": {}}, "resources": {"samples": 2},
+               "trajectory": {"runs": 1}}
+    (xc_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    host_dir = tmp_path / "host_metrics"
+    host_dir.mkdir()
+    host = {"tag": "smoke", "host": "server1", "system": {"sample_count": 5, "metrics": {"cpu.total": {"mean": 1.2}}},
+            "resources": {"samples": 5, "oversub": {"sandbox_count": {"max": 11}}}}
+    (host_dir / "collector_summary.json").write_text(json.dumps(host), encoding="utf-8")
+    (host_dir / "resources.jsonl").write_text("{}\n", encoding="utf-8")
+    args = type("A", (), {"summary": xc_dir / "summary.json", "host_summary": host_dir / "collector_summary.json",
+                          "out": None, "no_out_dir": False})()
+    rc = asyncio.run(_cmd_merge_metrics(args))
+    assert rc == 0
+    merged = json.loads((xc_dir / "summary.json").read_text(encoding="utf-8"))
+    assert merged["system"]["sample_count"] == 5
+    assert merged["resources"]["oversub"]["sandbox_count"]["max"] == 11
+    assert merged["collector_host"]["host"] == "server1"
+    assert (xc_dir / "resources.jsonl").is_file()
+    assert merged["trajectory"] == {"runs": 1}

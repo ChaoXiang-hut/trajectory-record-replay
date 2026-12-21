@@ -177,6 +177,15 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--out", type=Path, default=None, help="write Markdown comparison table to this file")
     report.add_argument("--format", choices=("json", "markdown"), default="markdown")
 
+    merge = sub.add_parser(
+        "merge-metrics",
+        help="merge a host-side collector_summary.json (system/resources from the AgentEnv host) into a summary.json",
+    )
+    merge.add_argument("--summary", type=Path, required=True, help="summary.json written by record/replay")
+    merge.add_argument("--host-summary", type=Path, required=True, help="collector_summary.json from the 113 host daemon")
+    merge.add_argument("--out", type=Path, default=None, help="write merged summary here (default: in place)")
+    merge.add_argument("--no-out-dir", action="store_true", help="do not copy the host JSONL samples next to summary.json")
+
     selfcheck = sub.add_parser("selfcheck", help="verify record/replay without a real model")
     selfcheck.add_argument("--work-dir", type=Path, default=None)
     selfcheck.add_argument("--sandbox", choices=("auto", "docker", "local"), default="auto")
@@ -391,6 +400,59 @@ async def _cmd_report(args: argparse.Namespace) -> int:
         print(f"report: {args.out}")
     else:
         print(text, end="")
+    return 0
+
+
+_HOST_SAMPLE_FILES = ("system.jsonl", "resources.jsonl", "per_sandbox.jsonl", "cgroup_slots.jsonl")
+
+
+async def _cmd_merge_metrics(args: argparse.Namespace) -> int:
+    """Merge a host-side collector summary (113) into the xc-side summary.json.
+
+    When the resource probe runs on the AgentEnv host (where cgroup/firecracker
+    data is real) instead of inside the runner sandbox, drop its
+    ``collector_summary.json`` into the xc metrics: the host's ``system`` and
+    ``resources`` replace the runner-side placeholders. The raw JSONL samples
+    under the host summary's directory are copied next to summary.json unless
+    ``--no-out-dir`` is given.
+    """
+    import shutil
+
+    summary_path = Path(args.summary)
+    host_path = Path(args.host_summary)
+    if not summary_path.is_file():
+        print(f"ERROR: summary not found: {summary_path}", file=sys.stderr)
+        return 1
+    if not host_path.is_file():
+        print(f"ERROR: host summary not found: {host_path}", file=sys.stderr)
+        return 1
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    host = json.loads(host_path.read_text(encoding="utf-8"))
+    for key in ("system", "resources"):
+        if host.get(key) is not None:
+            summary[key] = host[key]
+    if "host" in host:
+        summary.setdefault("collector_host", {})["host"] = host["host"]
+        summary["collector_host"]["tag"] = host.get("tag")
+        summary["collector_host"]["host_summary"] = str(host_path)
+    out_path = Path(args.out) if args.out else summary_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+    copied = []
+    if not args.no_out_dir:
+        src_dir = host_path.parent
+        dst_dir = out_path.parent
+        for name in _HOST_SAMPLE_FILES:
+            src = src_dir / name
+            if src.is_file():
+                shutil.copy2(src, dst_dir / name)
+                copied.append(name)
+    res = summary.get("resources") or {}
+    ov = res.get("oversub") or {}
+    print(
+        f"merged host metrics into {out_path}: sandboxes_max={(ov.get('sandbox_count') or {}).get('max')} "
+        f"copied={copied}"
+    )
     return 0
 
 
@@ -673,4 +735,6 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_verify(args))
     if args.command == "report":
         return asyncio.run(_cmd_report(args))
+    if args.command == "merge-metrics":
+        return asyncio.run(_cmd_merge_metrics(args))
     return 2
