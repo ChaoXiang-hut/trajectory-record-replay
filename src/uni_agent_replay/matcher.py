@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .models import ExchangeRecord
+from .models import ExchangeRecord, mark_retry_flags
 from .protocols import RequestSummary
 
 
@@ -18,11 +18,17 @@ class ReplayRunState:
     makes it atomic under a single asyncio event loop.
     """
 
-    def __init__(self, run_id: str, records: list[ExchangeRecord]):
+    def __init__(self, run_id: str, records: list[ExchangeRecord], *, skip_retry: bool = True):
         self.run_id = run_id
         self._by_index: dict[int, ExchangeRecord] = {}
         self._by_key: dict[tuple[str, str], list[int]] = {}
-        for record in sorted(records, key=lambda r: r.index):
+        self.skip_retry = skip_retry
+        # Effective retry flags: trust recorded retry=True, and recompute from
+        # timestamps for legacy recordings that predate the attempt/retry field.
+        mark_retry_flags(records)
+        effective = [r for r in records if not (skip_retry and r.retry)]
+        self._skipped_retries = len(records) - len(effective)
+        for record in sorted(effective, key=lambda r: r.index):
             self._by_index[record.index] = record
             self._by_key.setdefault((record.summary_kind, record.summary), []).append(record.index)
         self._consumed: set[int] = set()
@@ -30,6 +36,10 @@ class ReplayRunState:
     @property
     def total(self) -> int:
         return len(self._by_index)
+
+    @property
+    def skipped_retries(self) -> int:
+        return self._skipped_retries
 
     @property
     def consumed_count(self) -> int:

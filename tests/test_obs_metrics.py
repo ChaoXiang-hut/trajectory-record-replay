@@ -404,3 +404,72 @@ def test_ttft_falls_back_to_wall_minus_decode_without_mono_anchor() -> None:
     assert out["ttft_ms"]["n"] == 1
     assert abs(out["ttft_ms"]["p50"] - 200.0) < 0.01  # 1000ms wall - 800ms decode
     assert out["decode_ms"]["p50"] == 800.0
+
+
+def test_retry_flags_mark_superseded_attempts() -> None:
+    from uni_agent_replay.models import ExchangeRecord, mark_retry_flags
+
+    def rec(index, started, done, complete=True, summary="S"):
+        return ExchangeRecord(
+            index=index, method="POST", path="/chat/completions", summary_kind="openai", summary=summary,
+            request_bytes=1, request_sha256="", request_content_type=None, response_status=200,
+            response_bytes=1, response_sha256="", response_content_type=None, response_content_encoding=None,
+            started_at=started, request_done_at=started, upstream_started_at=started, upstream_done_at=done,
+            complete=complete, chunk_count=1,
+        )
+
+    a = rec(0, 0.0, 10.0)
+    b = rec(1, 5.0, 12.0)   # retry started before a finished -> a superseded
+    c = rec(2, 20.0, 25.0)  # later, separate repeat (no overlap) -> c stays non-retry
+    marked = mark_retry_flags([a, b, c])
+    assert marked == [0]
+    assert (a.attempt, a.retry) == (1, True)
+    assert (b.attempt, b.retry) == (2, False)
+    assert (c.attempt, c.retry) == (3, False)
+
+
+def test_replay_state_skips_retries_and_counts_them() -> None:
+    from uni_agent_replay.matcher import ReplayRunState
+    from uni_agent_replay.models import ExchangeRecord
+
+    def rec(index, started, done):
+        return ExchangeRecord(
+            index=index, method="POST", path="/chat/completions", summary_kind="openai", summary="S",
+            request_bytes=1, request_sha256="", request_content_type=None, response_status=200,
+            response_bytes=1, response_sha256="", response_content_type=None, response_content_encoding=None,
+            started_at=started, request_done_at=started, upstream_started_at=started, upstream_done_at=done,
+            complete=True, chunk_count=1,
+        )
+
+    records = [rec(0, 0.0, 10.0), rec(1, 5.0, 12.0)]
+    state = ReplayRunState("r1", records)
+    assert state.total == 1 and state.skipped_retries == 1
+    from uni_agent_replay.protocols import RequestSummary
+    got = state.match(RequestSummary(kind="openai", digest="S", model="m", stream=True))
+    assert got.index == 1
+
+
+def test_store_finalize_writes_attempt_retry(tmp_path) -> None:
+    from uni_agent_replay.models import ExchangeRecord, Manifest, RunMeta, now_iso
+    from uni_agent_replay.store import RecordingWriter
+
+    writer = RecordingWriter(tmp_path, "rec-retry", Manifest.new("rec-retry", uni_agent_commit=None, plugin_version="t"))
+    rw = writer.begin_run(RunMeta(run_id="r1", created_at=now_iso(), task_config={}))
+    rw._records = [
+        ExchangeRecord(index=0, method="POST", path="/v1/chat/completions", summary_kind="openai", summary="S",
+                       request_bytes=1, request_sha256="", request_content_type=None, response_status=200,
+                       response_bytes=1, response_sha256="", response_content_type=None, response_content_encoding=None,
+                       started_at=0.0, request_done_at=0.0, upstream_started_at=0.0, upstream_done_at=10.0, complete=True),
+        ExchangeRecord(index=1, method="POST", path="/v1/chat/completions", summary_kind="openai", summary="S",
+                       request_bytes=1, request_sha256="", request_content_type=None, response_status=200,
+                       response_bytes=1, response_sha256="", response_content_type=None, response_content_encoding=None,
+                       started_at=5.0, request_done_at=5.0, upstream_started_at=5.0, upstream_done_at=12.0, complete=True),
+    ]
+    for r in rw._records:
+        (tmp_path / "rec-retry" / "runs" / "r1" / "blobs" / f"req-{r.index:06d}.bin").write_bytes(b"x")
+    writer.finalize({})
+    lines = (tmp_path / "rec-retry" / "runs" / "r1" / "exchanges.jsonl").read_text(encoding="utf-8").splitlines()
+    import json
+    rows = [json.loads(line) for line in lines if line.strip()]
+    assert rows[0]["retry"] is True and rows[0]["attempt"] == 1
+    assert rows[1]["retry"] is False and rows[1]["attempt"] == 2

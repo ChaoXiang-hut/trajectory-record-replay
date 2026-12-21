@@ -75,6 +75,15 @@ class ExchangeRecord:
     complete: bool
     error: str | None = None
     chunk_count: int = 0
+    # Retry bookkeeping (set at recording finalize; old recordings may omit them,
+    # in which case replay recomputes the same flags from the timestamps).
+    #   attempt: 1-based order among exchanges sharing the same request summary,
+    #            ordered by started_at.
+    #   retry:   True if this attempt was superseded by a later retry that
+    #            started before this one's response completed (a stream-idle
+    #            retry, e.g. DSH's 300s timeout); replay skips these by default.
+    attempt: int = 1
+    retry: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -184,3 +193,44 @@ class Manifest:
             for r in manifest.runs
         ]
         return manifest
+
+
+def mark_retry_flags(records: list[ExchangeRecord]) -> list[int]:
+    """Compute attempt numbers and mark superseded retries in place.
+
+    Exchanges sharing the same (summary_kind, summary) digest form a group.
+    Sorted by started_at, an earlier attempt is marked ``retry=True`` (meaning
+    "superseded, skip on replay") when a later attempt started before the
+    earlier attempt's upstream response finished (or when the earlier attempt
+    never completed). The last such overlapping attempt stays ``retry=False``:
+    it is the one whose response the agent actually consumed.
+
+    Returns the indices of records marked as retries.
+    """
+    from collections import defaultdict
+
+    groups: dict[tuple[str, str], list[ExchangeRecord]] = defaultdict(list)
+    for r in records:
+        groups[(r.summary_kind, r.summary)].append(r)
+    marked: list[int] = []
+    for group in groups.values():
+        group.sort(key=lambda r: r.started_at)
+        n = len(group)
+        for i, r in enumerate(group):
+            r.attempt = i + 1
+            r.retry = False
+        for i in range(n - 1):
+            r = group[i]
+            nxt = group[i + 1]
+            done = r.upstream_done_at
+            overlapped = (not r.complete) or done is None or nxt.started_at < done
+            # also superseded if any later attempt started before r finished
+            if not overlapped:
+                for later in group[i + 1 :]:
+                    if later.started_at < (done or 0):
+                        overlapped = True
+                        break
+            if overlapped:
+                r.retry = True
+                marked.append(r.index)
+    return marked

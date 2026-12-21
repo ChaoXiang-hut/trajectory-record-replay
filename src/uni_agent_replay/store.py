@@ -38,6 +38,7 @@ from .models import (
     RunMeta,
     RunOutcome,
     RunSummary,
+    mark_retry_flags,
     validate_run_id,
 )
 
@@ -186,6 +187,22 @@ class RunWriter:
             seen.add(key)
         return dupes
 
+    def finalize_records(self) -> None:
+        """Compute retry flags and rewrite exchanges.jsonl with attempt/retry fields."""
+        marked = mark_retry_flags(self._records)
+        path = self.run_dir / _EXCHANGES_FILE
+        lines = "".join(
+            json.dumps(r.as_dict(), ensure_ascii=False, separators=(",", ":")) + "\n" for r in self._records
+        )
+        _atomic_write_bytes(path, lines.encode("utf-8"), sync=True)
+        if marked:
+            logger.info(
+                "run %s: %d retry exchange(s) marked (attempt>1, skipped on replay): %s",
+                self._meta.run_id,
+                len(marked),
+                marked[:10],
+            )
+
     def summary(self, outcome: RunOutcome | None) -> RunSummary:
         return RunSummary(
             run_id=self._meta.run_id,
@@ -249,6 +266,7 @@ class RecordingWriter:
     def finalize(self, outcomes: dict[str, RunOutcome]) -> Path:
         """Write the manifest; the recording is replayable only after this."""
         for run_id, run_writer in self._runs.items():
+            run_writer.finalize_records()
             dupes = run_writer.duplicate_digests()
             if dupes:
                 logger.warning(

@@ -22,7 +22,7 @@ from aiohttp import web
 from .canonical import sha256_bytes
 from .httpapp import AppServer
 from .matcher import ReplayMiss, ReplayRunState
-from .models import ChunkRecord, ExchangeRecord
+from .models import ChunkRecord, ExchangeRecord, mark_retry_flags
 from .protocols import summarize_request
 from .store import Recording, RecordingWriter
 
@@ -303,9 +303,11 @@ class ReplayBoundary:
         self._run_map = dict(run_map)
         self._recording_run_ids = set(recording.run_ids())
         self._states: dict[str, ReplayRunState] = {}
-        self._totals = {
-            replay_id: len(recording.exchanges(recorded_id)) for replay_id, recorded_id in self._run_map.items()
-        }
+        self._totals: dict[str, int] = {}
+        for replay_id, recorded_id in self._run_map.items():
+            recs = [e.record for e in recording.exchanges(recorded_id)]
+            mark_retry_flags(recs)
+            self._totals[replay_id] = sum(1 for r in recs if not r.retry)
         self._miss_counts: dict[str, int] = {}
         self._miss_examples: dict[str, list[dict[str, Any]]] = {}
         # Per-request serving timeline (replay side): request arrival, servo
@@ -346,6 +348,7 @@ class ReplayBoundary:
                 "matched": matched,
                 "remaining": total - matched,
                 "misses": self._miss_counts.get(replay_id, 0),
+                "skipped_retries": (state.skipped_retries if state is not None else 0),
                 "miss_examples": list(self._miss_examples.get(replay_id, [])),
             }
         return out
