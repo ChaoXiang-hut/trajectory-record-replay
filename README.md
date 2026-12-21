@@ -117,6 +117,26 @@ extra_info, stats), without re-running anything.
 - Recordings contain full prompts, source snippets and tool output; treat the
   recordings directory as sensitive (e.g. `chmod 700`) and never commit it.
 
+## AgentEnv sandboxes (uni-agent + PR #345)
+
+With uni-agent + [verl-project/uni-agent#345] applied, `provider: agentenv`
+sandboxes work like any other provider: connection settings come from
+`AGENTENV_API_URL` / `AGENTENV_SANDBOX_URL` / `AGENTENV_API_KEY` (or
+`sandbox_kwargs`), and `sandbox_kwargs.template` is preferred over `image`
+(see `examples/smoke-job-agentenv.json`). Because the sandbox is remote,
+in-sandbox agents reach the boundary through the deployment's port mapping:
+give the task `sandbox_kwargs.proxy_port` — the same contract the framework's
+Gateway uses — and the runner rewrites the agent-facing URL port to it
+automatically. Run the boundary on a routable interface:
+
+    UNI_AGENT_REPO=... ./run.sh record --job examples/smoke-job-agentenv.json \
+        --upstream http://model:8000/v1 \
+        --host 0.0.0.0 --boundary-token ... --agent-host <routable-host>
+
+`--agent-host` / `--agent-port` override the endpoint explicitly for any
+provider. White-box agents (ReAct, mem_agent) need none of this: they call
+the model from the host process directly.
+
 ## Phase-1 scope
 
 - OpenAI Chat Completions is the only protocol-aware summarizer; other

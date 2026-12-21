@@ -46,6 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="hostname agents use to reach the boundary, e.g. host.docker.internal for in-sandbox "
         "agents (binds the boundary on 0.0.0.0, injects the docker host-gateway route)",
     )
+    record.add_argument(
+        "--agent-port",
+        type=int,
+        default=None,
+        help="port as agents address the boundary (e.g. an AgentEnv proxy_port mapping); "
+        "auto-detected from agentenv sandbox_kwargs.proxy_port when omitted",
+    )
     record.add_argument("--upstream-timeout", type=float, default=600.0)
     record.add_argument("--model-name", default=None, help="model name for dataset mode (job files carry their own)")
     record.add_argument("--timeout", type=float, default=None, help="per-run timeout in dataset mode")
@@ -69,6 +76,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent-host",
         default=None,
         help="hostname agents use to reach the boundary, e.g. host.docker.internal for in-sandbox agents",
+    )
+    replay.add_argument(
+        "--agent-port",
+        type=int,
+        default=None,
+        help="port as agents address the boundary; auto-detected from agentenv proxy_port when omitted",
     )
     replay.add_argument(
         "--relocate",
@@ -245,6 +258,7 @@ async def _cmd_record(args: argparse.Namespace) -> int:
         upstream_timeout=args.upstream_timeout,
         run_notes={"imports": job["imports"]},
         agent_host=args.agent_host,
+        agent_port=args.agent_port,
     )
     manifest_path = writer.finalize({outcome.run_id: outcome for outcome in outcomes})
 
@@ -302,6 +316,7 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
         timeout_s=args.timeout,
         boundary_token=args.boundary_token,
         agent_host=args.agent_host,
+        agent_port=args.agent_port,
         pacing=args.pacing,
         relocate=dict(pair.split(":", 1) for pair in args.relocate or []),
     )

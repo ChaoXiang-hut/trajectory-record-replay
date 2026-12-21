@@ -18,6 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .models import RunMeta, RunOutcome, now_iso
 from .server import RecordBoundary, ReplayBoundary
@@ -30,13 +31,35 @@ logger = logging.getLogger(__name__)
 API_KEY_PLACEHOLDER = "replay-boundary"
 
 
-def _agent_base_url(boundary_base: str, agent_host: str | None) -> str:
-    """Rewrite the boundary URL to the hostname agents reach it by."""
-    if agent_host is None:
-        return boundary_base
-    scheme, _, rest = boundary_base.partition("://")
-    port = rest.rpartition(":")[2]
-    return f"http://{agent_host}:{port}"
+def resolve_agent_endpoint(
+    boundary_base: str,
+    task_config: Mapping[str, Any] | None = None,
+    *,
+    agent_host: str | None = None,
+    agent_port: int | None = None,
+) -> str:
+    """The base URL agents use to reach the boundary.
+
+    Explicit ``agent_host`` / ``agent_port`` win. Otherwise an ``agentenv``
+    sandbox with ``sandbox_kwargs.proxy_port`` rewrites the port — the same
+    contract the framework's task_runner applies to its Gateway session
+    endpoint, so task configs built for the Gateway path keep working here.
+    Otherwise the boundary's own address is used as-is.
+    """
+    url = urlparse(boundary_base)
+    host = agent_host or url.hostname or "127.0.0.1"
+    if agent_port is None and task_config is not None:
+        sandbox = task_config.get("sandbox")
+        if isinstance(sandbox, dict) and sandbox.get("provider") == "agentenv":
+            kwargs = sandbox.get("sandbox_kwargs")
+            proxy_port = kwargs.get("proxy_port") if isinstance(kwargs, dict) else None
+            if isinstance(proxy_port, int) and not isinstance(proxy_port, bool):
+                agent_port = proxy_port
+    port = agent_port or url.port
+    if port is None:
+        raise ValueError(f"boundary base URL carries no port: {boundary_base!r}")
+    host_part = f"[{host}]" if ":" in host else host
+    return f"{url.scheme}://{host_part}:{port}"
 
 
 def inject_docker_host_gateway(task_config: dict[str, Any], agent_host: str | None) -> dict[str, Any]:
@@ -173,6 +196,7 @@ async def record_runs(
     upstream_timeout: float = 600.0,
     run_notes: Mapping[str, Any] | None = None,
     agent_host: str | None = None,
+    agent_port: int | None = None,
 ) -> list[RunOutcome]:
     """Run specs against a real upstream, recording every model exchange.
 
@@ -190,7 +214,6 @@ async def record_runs(
         upstream_timeout=upstream_timeout,
     )
     base = await boundary.start(host, port)
-    agent_base = _agent_base_url(base, agent_host)
     semaphore = asyncio.Semaphore(max(1, concurrency))
     notes = dict(run_notes or {})
 
@@ -207,6 +230,7 @@ async def record_runs(
                 )
             )
             effective = dataclasses.replace(spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host))
+            agent_base = resolve_agent_endpoint(base, spec.task_config, agent_host=agent_host, agent_port=agent_port)
             return await run_spec(
                 effective,
                 base_url=f"{agent_base}/rec/{spec.run_id}/v1",
@@ -242,6 +266,7 @@ async def replay_runs(
     timeout_s: float | None = None,
     boundary_token: str | None = None,
     agent_host: str | None = None,
+    agent_port: int | None = None,
     pacing: bool = False,
     relocate: Mapping[str, str] | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
@@ -274,11 +299,11 @@ async def replay_runs(
     if pacing:
         boundary.enable_pacing()
     base = await boundary.start(host, port)
-    agent_base = _agent_base_url(base, agent_host)
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _run_one(spec: RunSpec) -> RunOutcome:
         async with semaphore:
+            agent_base = resolve_agent_endpoint(base, spec.task_config, agent_host=agent_host, agent_port=agent_port)
             url = f"{agent_base}/rep/{recording.recording_id}/{spec.run_id}/v1"
             effective = dataclasses.replace(spec, task_config=inject_docker_host_gateway(spec.task_config, agent_host))
             outcome = await run_spec(
