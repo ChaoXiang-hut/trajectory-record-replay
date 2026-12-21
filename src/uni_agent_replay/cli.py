@@ -767,6 +767,12 @@ async def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 
+def runner_commit() -> str | None:
+    from . import runner
+
+    return runner.uni_agent_commit()
+
+
 def _gateway_chat_template_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     kwargs: dict[str, Any] = {}
     if getattr(args, "enable_thinking", False):
@@ -794,7 +800,7 @@ async def _cmd_gw_record(args: argparse.Namespace) -> int:
         for spec in job["specs"]
     ]
     recording_id = args.recording_id or datetime.now().strftime("gw-rec-%Y%m%d-%H%M%S")
-    manifest = Manifest.new(recording_id, uni_agent_commit=None, plugin_version=__version__)
+    manifest = Manifest.new(recording_id, uni_agent_commit=runner_commit(), plugin_version=__version__)
     writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
     metrics_dir = args.metrics_dir or (args.recordings_dir / recording_id / "metrics")
     sampler: SystemSampler | None = None
@@ -855,6 +861,8 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
     from .store import Recording
 
     recording = await asyncio.to_thread(Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify)
+    for run_id in recording.run_ids():
+        _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
     metrics_dir = args.metrics_dir or (args.log_root / f"metrics-{args.recording_id}")
     sampler: SystemSampler | None = None
     async with contextlib.AsyncExitStack() as stack:
