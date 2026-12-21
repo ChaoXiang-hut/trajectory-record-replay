@@ -29,6 +29,19 @@ from .collector.trajectory import summarize_dsh_sessions_dir, summarize_replay_t
 from .models import Manifest, validate_run_id
 
 
+def _add_gateway_common_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
+    p.add_argument("--log-root", type=Path, default=Path("runs/record-logs"))
+    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--no-metrics", action="store_true")
+    p.add_argument("--metrics-interval", type=float, default=1.0)
+    p.add_argument("--metrics-dir", type=Path, default=None)
+    p.add_argument("--resource-probe", action="store_true")
+    p.add_argument("--cgroup-base", default="/sys/fs/cgroup/aenv")
+    p.add_argument("--aenv-api-url", default=None)
+    p.add_argument("--aenv-api-key", default=None)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="uni-agent-replay",
@@ -186,6 +199,42 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument("--out", type=Path, default=None, help="write merged summary here (default: in place)")
     merge.add_argument("--no-out-dir", action="store_true", help="do not copy the host JSONL samples next to summary.json")
 
+    gw_record = sub.add_parser("gw-record", help="record via the real uni-agent GatewayActor (gateway<->llmserver boundary)")
+    _add_gateway_common_args(gw_record)
+    gw_record.add_argument("--job", type=Path, default=None)
+    gw_record.add_argument("--recording-id", default=None)
+    gw_record.add_argument("--dataset", type=Path, default=None)
+    gw_record.add_argument("--upstream", required=True, help="vLLM OpenAI-compatible base URL, e.g. http://host:8080/v1")
+    gw_record.add_argument("--model-name", default=None)
+    gw_record.add_argument("--timeout", type=float, default=None)
+    gw_record.add_argument("--tokenizer", default=os.environ.get("GATEWAY_TOKENIZER_PATH"), help="tokenizer.json path (or directory) for the served model")
+    gw_record.add_argument("--tool-parser", default="deepseek_v4")
+    gw_record.add_argument("--hf-model-type", default="deepseek_v4")
+    gw_record.add_argument("--bind-address", default=None, help="UNI_AGENT_GATEWAY_BIND_ADDRESS (host the gateway binds)")
+    gw_record.add_argument("--upstream-timeout", type=float, default=900.0)
+    gw_record.add_argument("--session-temperature", type=float, default=0.0)
+    gw_record.add_argument("--session-max-tokens", type=int, default=8192)
+    gw_record.add_argument("--reasoning-effort", default=None)
+    gw_record.add_argument("--enable-thinking", action="store_true")
+
+    gw_replay = sub.add_parser("gw-replay", help="replay through the real uni-agent GatewayActor with no model")
+    _add_gateway_common_args(gw_replay)
+    gw_replay.add_argument("--recording-id", required=True)
+    gw_replay.add_argument("--runs", nargs="*", default=None)
+    gw_replay.add_argument("--replicas", type=int, default=1)
+    gw_replay.add_argument("--tokenizer", default=os.environ.get("GATEWAY_TOKENIZER_PATH"))
+    gw_replay.add_argument("--tool-parser", default="deepseek_v4")
+    gw_replay.add_argument("--hf-model-type", default="deepseek_v4")
+    gw_replay.add_argument("--bind-address", default=None)
+    gw_replay.add_argument("--session-temperature", type=float, default=0.0)
+    gw_replay.add_argument("--session-max-tokens", type=int, default=8192)
+    gw_replay.add_argument("--reasoning-effort", default=None)
+    gw_replay.add_argument("--enable-thinking", action="store_true")
+    gw_replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
+    gw_replay.add_argument("--pacing", action="store_true")
+    gw_replay.add_argument("--no-verify", action="store_true")
+    gw_replay.add_argument("--timeout", type=float, default=None)
+
     selfcheck = sub.add_parser("selfcheck", help="verify record/replay without a real model")
     selfcheck.add_argument("--work-dir", type=Path, default=None)
     selfcheck.add_argument("--sandbox", choices=("auto", "docker", "local"), default="auto")
@@ -200,7 +249,7 @@ def _ensure_uni_agent(command: str) -> None:
     The plugin only needs uni-agent's task/agent/tool layer; pointing
     UNI_AGENT_REPO at a checkout is enough because the package is pure Python.
     """
-    if command not in {"record", "replay", "selfcheck"}:
+    if command not in {"record", "replay", "selfcheck", "gw-record", "gw-replay"}:
         return
     try:
         import uni_agent  # noqa: F401
@@ -717,6 +766,165 @@ async def _cmd_verify(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+
+def _gateway_chat_template_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if getattr(args, "enable_thinking", False):
+        kwargs["enable_thinking"] = True
+    if getattr(args, "reasoning_effort", None):
+        kwargs["reasoning_effort"] = args.reasoning_effort
+    return kwargs
+
+
+async def _cmd_gw_record(args: argparse.Namespace) -> int:
+    from . import gateway as gw
+    from .store import RecordingWriter
+
+    if bool(args.job) == bool(args.dataset):
+        raise SystemExit("provide exactly one of --job or --dataset")
+    job = _load_job(args.job) if args.job else _load_dataset(args.dataset, args.model_name, args.timeout)
+    _import_modules(job["imports"])
+    specs = [
+        gw.GatewayRunSpec(
+            run_id=spec["run_id"],
+            task_config=spec["task_config"],
+            model_name=spec["model_name"],
+            timeout_s=spec["timeout_s"],
+        )
+        for spec in job["specs"]
+    ]
+    recording_id = args.recording_id or datetime.now().strftime("gw-rec-%Y%m%d-%H%M%S")
+    manifest = Manifest.new(recording_id, uni_agent_commit=None, plugin_version=__version__)
+    writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
+    metrics_dir = args.metrics_dir or (args.recordings_dir / recording_id / "metrics")
+    sampler: SystemSampler | None = None
+    async with contextlib.AsyncExitStack() as stack:
+        if not args.no_metrics:
+            sampler = await stack.enter_async_context(_make_sampler(args, metrics_dir))
+        outcomes = await gw.record_runs_gateway(
+            specs,
+            writer=writer,
+            upstream_base=args.upstream,
+            model_name=args.model_name or job.get("model_name") or "deepseek-v4-flash",
+            tokenizer_path=args.tokenizer,
+            tool_parser_name=args.tool_parser,
+            hf_model_type=args.hf_model_type,
+            apply_chat_template_kwargs=_gateway_chat_template_kwargs(args),
+            bind_address=args.bind_address,
+            log_root=args.log_root,
+            concurrency=args.concurrency,
+            upstream_timeout=args.upstream_timeout,
+            session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
+            run_notes={"imports": job["imports"], "mode": "gateway"},
+        )
+    manifest_path = writer.finalize({outcome.run_id: outcome for outcome in outcomes})
+    print(f"recording: {manifest_path}")
+    for outcome in outcomes:
+        stats = outcome.boundary_stats or {}
+        status = "ok" if outcome.error is None else f"error: {outcome.error}"
+        print(
+            f"  {outcome.run_id}: reward={outcome.reward} finished={outcome.finished} "
+            f"exchanges={stats.get('exchanges', outcome.exchange_count)} ({status})"
+        )
+    if sampler is not None:
+        summary = build_summary(
+            "record",
+            recording_id=recording_id,
+            system=summarize_samples(sampler.samples),
+            trajectory=_merge_trajectory_detail(
+                "record",
+                summarize_trajectory("record", outcomes),
+                outcomes,
+                args.recordings_dir / recording_id / "runs",
+            ),
+        )
+        resources = sampler.resource_summary()
+        if resources is not None:
+            summary["resources"] = resources
+        dsh = summarize_dsh_sessions_dir(args.log_root)
+        if dsh.get("files"):
+            summary["trajectory"]["dsh_sessions"] = {k: v for k, v in dsh.items() if k != "sessions"}
+        write_summary(metrics_dir / "summary.json", summary)
+        print(f"metrics: {metrics_dir} ({len(sampler.samples)} samples)")
+    return 0 if all(o.error is None for o in outcomes) else 1
+
+
+async def _cmd_gw_replay(args: argparse.Namespace) -> int:
+    from . import gateway as gw
+    from . import runner
+    from .store import Recording
+
+    recording = await asyncio.to_thread(Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify)
+    metrics_dir = args.metrics_dir or (args.log_root / f"metrics-{args.recording_id}")
+    sampler: SystemSampler | None = None
+    async with contextlib.AsyncExitStack() as stack:
+        if not args.no_metrics:
+            sampler = await stack.enter_async_context(_make_sampler(args, metrics_dir))
+        outcomes, run_map = await gw.replay_runs_gateway(
+            recording,
+            run_ids=args.runs,
+            replicas=args.replicas,
+            tokenizer_path=args.tokenizer,
+            tool_parser_name=args.tool_parser,
+            hf_model_type=args.hf_model_type,
+            apply_chat_template_kwargs=_gateway_chat_template_kwargs(args),
+            bind_address=args.bind_address,
+            log_root=args.log_root,
+            concurrency=args.concurrency,
+            timeout_s=args.timeout,
+            pacing=args.pacing,
+            session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
+        )
+    report: dict[str, Any] = {"recording_id": recording.recording_id, "run_map": run_map, "runs": [], "passed": True}
+    for outcome in outcomes:
+        recorded = recording.outcome(run_map[outcome.run_id])
+        diffs = runner.compare_outcomes(recorded, outcome)
+        report["runs"].append(
+            {
+                "run_id": outcome.run_id,
+                "reward": outcome.reward,
+                "recorded_reward": recorded.reward if recorded else None,
+                "finished": outcome.finished,
+                "recorded_finished": recorded.finished if recorded else None,
+                "matched": (outcome.boundary_stats or {}).get("matched", 0),
+                "total": (outcome.boundary_stats or {}).get("total", 0),
+                "remaining": (outcome.boundary_stats or {}).get("remaining", 0),
+                "misses": (outcome.boundary_stats or {}).get("misses", 0),
+                "skipped_retries": (outcome.boundary_stats or {}).get("skipped_retries", 0),
+                "error": outcome.error,
+                "wall_s": outcome.wall_s,
+                "extra_info": outcome.extra_info,
+                "diffs": diffs,
+            }
+        )
+        if diffs:
+            report["passed"] = False
+    if sampler is not None:
+        trajectory = _merge_trajectory_detail(
+            "replay", summarize_trajectory("replay", outcomes), outcomes, None, recording=recording
+        )
+        report["metrics"] = build_summary(
+            "replay", recording_id=recording.recording_id, system=summarize_samples(sampler.samples), trajectory=trajectory
+        )
+        resources = sampler.resource_summary()
+        if resources is not None:
+            report["metrics"]["resources"] = resources
+        write_summary(metrics_dir / "summary.json", report["metrics"])
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+        print(f"replay report: {args.out}")
+    for run in report["runs"]:
+        status = "ok" if not run["diffs"] else "MISMATCH"
+        print(
+            f"  {run['run_id']}: reward={run['reward']} (recorded {run['recorded_reward']}) "
+            f"matched={run['matched']}/{run['total']} [{status}]"
+        )
+        for diff in run["diffs"]:
+            print(f"    - {diff}")
+    return 0 if report["passed"] else 1
+
+
 async def _cmd_selfcheck(args: argparse.Namespace) -> int:
     from . import selfcheck
 
@@ -738,4 +946,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_report(args))
     if args.command == "merge-metrics":
         return asyncio.run(_cmd_merge_metrics(args))
+    if args.command == "gw-record":
+        return asyncio.run(_cmd_gw_record(args))
+    if args.command == "gw-replay":
+        return asyncio.run(_cmd_gw_replay(args))
     return 2

@@ -1,0 +1,818 @@
+"""Record / replay at the uni-agent Gateway <-> LLMServer boundary.
+
+The plugin does **not** modify uni-agent.  uni-agent's ``GatewayActor`` owns
+routing, adapters, the ``MessageCodec`` and ``GatewaySession``; it calls its
+injected backend (normally ``verl.workers.rollout.llm_server.LLMServerClient``)
+through one method::
+
+    output = await backend.generate(request_id=session_id, prompt_ids=..., sampling_params=...,
+                                    image_data=..., video_data=..., mm_processor_kwargs=...)
+    # output: token_ids, log_probs, stop_reason, extra_fields, ...
+
+This module supplies drop-in backends for that exact interface:
+
+* :class:`RecordingLLMClient` — wraps the real backend, records every
+  generation (prompt token ids + sampling params + ``TokenOutput``) as an
+  ordinary ExchangeRecord, and returns the real output unchanged.
+* :class:`ReplayLLMClient` — answers ``generate`` from a recording with no
+  model at all; fails closed on anything it cannot match.
+* :class:`HttpCompletionsLLMServerClient` — a stand-in LLMServerClient that
+  posts token ids to a vLLM OpenAI-compatible ``/v1/completions`` endpoint
+  (used when there is no Ray/verl replica pool, e.g. standalone smoke runs).
+
+``record_runs_gateway`` / ``replay_runs_gateway`` drive the **real**
+``uni_agent.gateway.gateway._GatewayActor`` (the same class ``GatewayManager``
+spawns with Ray) in-process and call the real runner entry point
+``uni_agent.framework.task_runner.run_task(session=handle, ...)`` per run, so
+the agent, sandbox, codec, tool parser and session are all uni-agent's own.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .canonical import canonical_json, digest_value, sha256_bytes
+from .matcher import ReplayMiss, ReplayRunState
+from .models import ExchangeRecord, RunMeta, RunOutcome, now_iso
+from .protocols import RequestSummary
+from .store import Recording, RecordingWriter
+
+logger = logging.getLogger(__name__)
+
+GATEWAY_PATH = "/gateway/generate"
+GATEWAY_SUMMARY_KIND = "gw-token-v1"
+DEFAULT_ALLOWED_SAMPLING_KEYS = frozenset({"temperature", "top_p", "top_k", "max_tokens", "stop"})
+
+#: Tool observations are produced by the (fresh) sandbox on replay and may
+#: differ textually; their content is masked out of the prompt digest just like
+#: the HTTP-boundary summarizer ignores ``tool`` message content.
+_TOOL_RESULT_RE = re.compile(r"<tool_result>.*?</tool_result>", re.DOTALL)
+
+
+# ---------------------------------------------------------------------------
+# TokenOutput-shaped view (same attributes GatewaySession reads)
+# ---------------------------------------------------------------------------
+@dataclass
+class TokenOutputView:
+    """Minimal ``TokenOutput`` shape consumed by ``GatewaySession``."""
+
+    token_ids: list[int]
+    log_probs: list[float] | None = None
+    routed_experts: Any = None
+    stop_reason: str | None = None
+    num_preempted: int | None = None
+    extra_fields: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "token_ids": list(self.token_ids),
+            "log_probs": list(self.log_probs) if self.log_probs is not None else None,
+            "stop_reason": self.stop_reason,
+            "num_preempted": self.num_preempted,
+            "extra_fields": dict(self.extra_fields or {}),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TokenOutputView:
+        return cls(
+            token_ids=[int(t) for t in data.get("token_ids") or []],
+            log_probs=data.get("log_probs"),
+            stop_reason=data.get("stop_reason"),
+            num_preempted=data.get("num_preempted"),
+            extra_fields=dict(data.get("extra_fields") or {}),
+        )
+
+
+# ---------------------------------------------------------------------------
+# tokenizer + request summary
+# ---------------------------------------------------------------------------
+def load_tokenizer(tokenizer_path: str | os.PathLike[str] | None) -> Any:
+    """Load the fast tokenizer (``tokenizer.json`` or its directory) for the codec."""
+    if not tokenizer_path:
+        return None
+    path = Path(tokenizer_path)
+    if path.is_dir():
+        path = path / "tokenizer.json"
+    from transformers import PreTrainedTokenizerFast
+
+    return PreTrainedTokenizerFast(tokenizer_file=str(path))
+
+
+def gateway_request_summary(
+    prompt_ids: Sequence[int],
+    sampling_params: Mapping[str, Any] | None,
+    tokenizer: Any = None,
+) -> RequestSummary:
+    """Structural digest of one token-level generation request.
+
+    With a tokenizer the prompt is decoded and ``<tool_result>…</tool_result>``
+    bodies are blanked (sandbox observations may differ on replay while the
+    conversation structure stays the same). Without one the raw token ids are
+    hashed, which matches exact replay only.
+    """
+    if tokenizer is not None:
+        text = tokenizer.decode(list(prompt_ids), skip_special_tokens=False)
+        prompt_repr: Any = _TOOL_RESULT_RE.sub("<tool_result></tool_result>", text)
+    else:
+        prompt_repr = [int(t) for t in prompt_ids]
+    digest = digest_value(
+        {
+            "path": GATEWAY_PATH,
+            "prompt": prompt_repr,
+            "sampling": dict(sampling_params or {}),
+        }
+    )
+    return RequestSummary(kind=GATEWAY_SUMMARY_KIND, digest=digest, model=None, stream=None)
+
+
+# ---------------------------------------------------------------------------
+# RecordingLLMClient: wraps the real LLMServerClient and records
+# ---------------------------------------------------------------------------
+class RecordingLLMClient:
+    """LLMServerClient-compatible backend that records every generation.
+
+    Injected in place of the real LLMServerClient (``GatewayManager(llm_client=...)``
+    or directly into ``_GatewayActor(config, backend)``).  Each ``generate`` call
+    becomes an ExchangeRecord whose request blob is the JSON of
+    ``{request_id, prompt_ids, sampling_params}`` and whose response blob is the
+    JSON of the recorded ``TokenOutput`` (plus a ``usage`` block so the
+    collector's token metrics work unchanged).
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        writer: RecordingWriter,
+        *,
+        tokenizer: Any = None,
+        model_name: str | None = None,
+        supports_agent_context: bool = False,
+    ) -> None:
+        self._inner = inner
+        self._writer = writer
+        self._tokenizer = tokenizer
+        self._model_name = model_name
+        self.supports_agent_context = supports_agent_context
+        self._stats: dict[str, dict[str, int]] = {}
+
+    def stats(self) -> dict[str, dict[str, int]]:
+        return {run_id: dict(entry) for run_id, entry in self._stats.items()}
+
+    def _note(self, run_id: str, complete: bool) -> None:
+        entry = self._stats.setdefault(run_id, {"exchanges": 0, "incomplete": 0, "error_responses": 0})
+        entry["exchanges"] += 1
+        if not complete:
+            entry["incomplete"] += 1
+
+    async def generate(
+        self,
+        request_id: str,
+        *,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: Any = None,
+        video_data: Any = None,
+        audio_data: Any = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        run_id = str(request_id)
+        try:
+            run_writer = self._writer.run(run_id)
+        except KeyError:
+            # Not a tracked run: forward without recording.
+            return await self._inner.generate(
+                request_id=request_id,
+                prompt_ids=prompt_ids,
+                sampling_params=sampling_params,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+                **kwargs,
+            )
+
+        request_payload = {
+            "request_id": run_id,
+            "prompt_ids": [int(t) for t in prompt_ids],
+            "sampling_params": dict(sampling_params),
+            "has_image": image_data is not None,
+            "has_video": video_data is not None,
+        }
+        body = canonical_json(request_payload).encode("utf-8")
+        summary = gateway_request_summary(prompt_ids, sampling_params, self._tokenizer)
+        started = time.time()
+        index = await run_writer.next_index()
+        record = ExchangeRecord(
+            index=index,
+            method="POST",
+            path=GATEWAY_PATH,
+            summary_kind=summary.kind,
+            summary=summary.digest,
+            request_bytes=len(body),
+            request_sha256=sha256_bytes(body),
+            request_content_type="application/json",
+            response_status=200,
+            response_bytes=0,
+            response_sha256="",
+            response_content_type="application/json",
+            response_content_encoding=None,
+            started_at=started,
+            request_done_at=time.time(),
+            upstream_started_at=time.time(),
+            upstream_done_at=None,
+            complete=False,
+        )
+        try:
+            output = await self._inner.generate(
+                request_id=request_id,
+                prompt_ids=prompt_ids,
+                sampling_params=sampling_params,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+                **kwargs,
+            )
+        except BaseException as exc:
+            record.error = f"upstream {type(exc).__name__}: {exc}"
+            record.upstream_done_at = time.time()
+            await self._commit_incomplete(run_id, run_writer, record, body)
+            self._note(run_id, False)
+            raise
+
+        record.upstream_done_at = time.time()
+        view = output if isinstance(output, TokenOutputView) else _to_view(output)
+        record_payload = view.as_dict()
+        record_payload["usage"] = {
+            "prompt_tokens": len(prompt_ids),
+            "completion_tokens": len(view.token_ids),
+            "total_tokens": len(prompt_ids) + len(view.token_ids),
+        }
+        blob = json.dumps(record_payload, ensure_ascii=False).encode("utf-8")
+        try:
+            part = run_writer.response_part_path(index)
+            part.write_bytes(blob)
+            run_writer.promote_response(index)
+            record.response_bytes = len(blob)
+            record.response_sha256 = sha256_bytes(blob)
+            record.complete = True
+            await run_writer.commit_exchange(record, body)
+        except Exception:
+            run_writer.mark_poisoned(f"could not persist exchange {record.index}")
+            logger.exception("run %s: failed to persist exchange %d", run_id, record.index)
+        self._note(run_id, True)
+        return output
+
+    async def _commit_incomplete(self, run_id: str, run_writer: Any, record: ExchangeRecord, body: bytes) -> None:
+        try:
+            await run_writer.commit_exchange(record, body)
+        except Exception:
+            run_writer.mark_poisoned(f"could not persist exchange {record.index}")
+            logger.exception("run %s: failed to persist exchange %d", run_id, record.index)
+
+
+def _to_view(output: Any) -> TokenOutputView:
+    if isinstance(output, TokenOutputView):
+        return output
+    if isinstance(output, Mapping):
+        return TokenOutputView.from_dict(output)
+    return TokenOutputView(
+        token_ids=[int(t) for t in getattr(output, "token_ids", [])],
+        log_probs=getattr(output, "log_probs", None),
+        stop_reason=getattr(output, "stop_reason", None),
+        num_preempted=getattr(output, "num_preempted", None),
+        extra_fields=dict(getattr(output, "extra_fields", None) or {}),
+    )
+
+
+# ---------------------------------------------------------------------------
+# ReplayLLMClient: serves recorded TokenOutputs without a model
+# ---------------------------------------------------------------------------
+class ReplayLLMClient:
+    """LLMServerClient-compatible backend that replays recorded generations.
+
+    ``run_map`` maps each gateway session id (replay run id) to the recorded
+    run id it replays, giving every replica its own match state.
+    """
+
+    def __init__(
+        self,
+        recording: Recording,
+        *,
+        run_map: Mapping[str, str],
+        tokenizer: Any = None,
+        pacing: bool = False,
+        pacing_max_s: float = 120.0,
+    ) -> None:
+        self._recording = recording
+        self._run_map = dict(run_map)
+        self._recording_run_ids = set(recording.run_ids())
+        self._tokenizer = tokenizer
+        self._states: dict[str, ReplayRunState] = {}
+        self._totals: dict[str, int] = {}
+        for replay_id, recorded_id in self._run_map.items():
+            state = ReplayRunState(replay_id, [e.record for e in recording.exchanges(recorded_id)])
+            self._states[replay_id] = state
+            self._totals[replay_id] = state.total
+        self._miss_counts: dict[str, int] = {}
+        self._miss_examples: dict[str, list[dict[str, Any]]] = {}
+        self._timeline: dict[str, list[dict[str, Any]]] = {}
+        self._pacing = pacing
+        self._pacing_max_s = pacing_max_s
+
+    def stats(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for replay_id in self._run_map:
+            state = self._states.get(replay_id)
+            total = self._totals[replay_id]
+            matched = state.consumed_count if state is not None else 0
+            out[replay_id] = {
+                "total": total,
+                "matched": matched,
+                "remaining": total - matched,
+                "misses": self._miss_counts.get(replay_id, 0),
+                "skipped_retries": state.skipped_retries if state is not None else 0,
+                "miss_examples": list(self._miss_examples.get(replay_id, [])),
+            }
+        return out
+
+    def timing(self) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        for run_id, rows in self._timeline.items():
+            out[run_id] = [dict(r) for r in sorted(rows, key=lambda r: r["started_at"])]
+        return out
+
+    def _record_miss(self, replay_id: str, message: str, summary: RequestSummary) -> None:
+        self._miss_counts[replay_id] = self._miss_counts.get(replay_id, 0) + 1
+        examples = self._miss_examples.setdefault(replay_id, [])
+        if len(examples) < 20:
+            examples.append({"kind": summary.kind, "digest": summary.digest[:16], "message": message})
+
+    async def generate(
+        self,
+        request_id: str,
+        *,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: Any = None,
+        video_data: Any = None,
+        audio_data: Any = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> TokenOutputView:
+        replay_id = str(request_id)
+        recorded_id = self._run_map.get(replay_id)
+        state = self._states.get(replay_id)
+        if recorded_id is None or state is None or recorded_id not in self._recording_run_ids:
+            raise RuntimeError(f"replay: unknown gateway session {replay_id!r}")
+        arrived = time.time()
+        summary = gateway_request_summary(prompt_ids, sampling_params, self._tokenizer)
+        try:
+            record = state.match(summary)
+        except ReplayMiss as exc:
+            self._record_miss(replay_id, str(exc), summary)
+            raise RuntimeError(f"replay miss: {exc}") from exc
+
+        pause_ms = 0.0
+        if self._pacing and record.upstream_done_at is not None and record.started_at is not None:
+            delay = min(record.upstream_done_at - record.started_at, self._pacing_max_s)
+            if delay > 0:
+                t0 = time.monotonic()
+                await asyncio.sleep(delay)
+                pause_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+        blob = self._recording.read_response(recorded_id, record.index)
+        if len(blob) != record.response_bytes or (
+            not self._recording.verified and sha256_bytes(blob) != record.response_sha256
+        ):
+            raise RuntimeError(f"replay: response blob of exchange {record.index} failed the integrity check")
+        data = json.loads(blob.decode("utf-8"))
+        served = time.time()
+        recorded_model_ms = None
+        if record.upstream_done_at is not None and record.started_at is not None:
+            recorded_model_ms = round((record.upstream_done_at - record.started_at) * 1000.0, 2)
+        self._timeline.setdefault(replay_id, []).append(
+            {
+                "index": record.index,
+                "started_at": arrived,
+                "served_at": served,
+                "served_ms": round((served - arrived) * 1000.0 - pause_ms, 2),
+                "recorded_model_ms": recorded_model_ms,
+                "pacing_pause_ms": pause_ms,
+                "status": record.response_status,
+                "response_bytes": len(blob),
+            }
+        )
+        return TokenOutputView.from_dict(data)
+
+
+# ---------------------------------------------------------------------------
+# HttpCompletionsLLMServerClient: LLMServerClient over a vLLM /v1/completions
+# ---------------------------------------------------------------------------
+def completions_url(upstream_base: str) -> str:
+    base = upstream_base.rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base[: -len("/chat/completions")] + "/completions"
+    if base.endswith("/v1"):
+        return base + "/completions"
+    return base + "/v1/completions"
+
+
+class HttpCompletionsLLMServerClient:
+    """Stand-in LLMServerClient that posts token ids to an OpenAI-compatible vLLM.
+
+    Mirrors the ``generate`` contract of ``verl.workers.rollout.llm_server.LLMServerClient``
+    for standalone runs (no Ray replica pool): ``prompt_ids`` go straight to
+    ``/v1/completions`` with ``return_token_ids=true`` and the response's
+    ``token_ids`` become the ``TokenOutput``.
+    """
+
+    def __init__(
+        self,
+        upstream_base: str,
+        model: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 900.0,
+    ) -> None:
+        self.url = completions_url(upstream_base)
+        self.model = model
+        self.api_key = api_key
+        self.timeout = timeout
+        self._session: Any = None
+
+    async def _client(self) -> Any:
+        import aiohttp
+
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout))
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def generate(
+        self,
+        request_id: str,
+        *,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: Any = None,
+        video_data: Any = None,
+        audio_data: Any = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> TokenOutputView:
+        if image_data or video_data or audio_data:
+            raise NotImplementedError("multimodal inputs need the verl LLMServerClient backend")
+        body: dict[str, Any] = {
+            "model": self.model,
+            "prompt": [int(t) for t in prompt_ids],
+            "max_tokens": int(sampling_params.get("max_tokens") or 1024),
+            "temperature": float(sampling_params.get("temperature", 0.0)),
+            "return_token_ids": True,
+        }
+        if sampling_params.get("top_p") is not None:
+            body["top_p"] = sampling_params["top_p"]
+        if sampling_params.get("top_k") is not None:
+            body["top_k"] = sampling_params["top_k"]
+        if sampling_params.get("stop"):
+            body["stop"] = sampling_params["stop"]
+        want_logprobs = bool(sampling_params.get("logprobs"))
+        if want_logprobs:
+            body["logprobs"] = 1
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        client = await self._client()
+        async with client.post(self.url, json=body, headers=headers) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise RuntimeError(f"vLLM {self.url} HTTP {resp.status}: {text[:500]}")
+            data = json.loads(text)
+        choice = (data.get("choices") or [{}])[0]
+        token_ids = choice.get("token_ids")
+        if not token_ids:
+            raise RuntimeError("vLLM response has no token_ids (does the server support return_token_ids?)")
+        log_probs = None
+        if want_logprobs:
+            token_logprobs = (choice.get("logprobs") or {}).get("token_logprobs")
+            if token_logprobs is not None and len(token_logprobs) == len(token_ids):
+                log_probs = [float(x) if x is not None else 0.0 for x in token_logprobs]
+        finish = choice.get("finish_reason")
+        stop_reason = {"stop": "completed", "length": "length"}.get(finish, finish)
+        return TokenOutputView(
+            token_ids=[int(t) for t in token_ids],
+            log_probs=log_probs,
+            stop_reason=stop_reason,
+            extra_fields={},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Real uni-agent GatewayActor glue (non-invasive; imported lazily)
+# ---------------------------------------------------------------------------
+def build_gateway_actor_config(
+    tokenizer: Any,
+    *,
+    tool_parser_name: str | None = "deepseek_v4",
+    hf_model_type: str | None = "deepseek_v4",
+    allowed_sampling_keys: Iterable[str] | None = None,
+    apply_chat_template_kwargs: Mapping[str, Any] | None = None,
+) -> Any:
+    """Build the real ``GatewayActorConfig`` for a token-level gateway run."""
+    from uni_agent.gateway.config import GatewayActorConfig
+
+    return GatewayActorConfig(
+        tokenizer=tokenizer,
+        tool_parser_name=tool_parser_name,
+        rollout_backend=None,  # None -> verl tool-parser registry (e.g. deepseek_v4)
+        hf_model_type=hf_model_type,
+        apply_chat_template_kwargs=dict(apply_chat_template_kwargs or {}),
+        allowed_request_sampling_param_keys=frozenset(allowed_sampling_keys or DEFAULT_ALLOWED_SAMPLING_KEYS),
+    )
+
+
+def create_gateway_actor(config: Any, backend: Any) -> Any:
+    """Instantiate uni-agent's real ``_GatewayActor`` with an injected backend."""
+    from uni_agent.gateway.gateway import _GatewayActor
+
+    return _GatewayActor(config, backend)
+
+
+def _gateway_bind(bind_address: str | None) -> None:
+    if bind_address:
+        os.environ["UNI_AGENT_GATEWAY_BIND_ADDRESS"] = bind_address
+
+
+@dataclass
+class GatewayRunSpec:
+    """One episode: a model-free task config plus run identity."""
+
+    run_id: str
+    task_config: dict[str, Any]
+    model_name: str | None = None
+    timeout_s: float | None = None
+
+
+def _agent_name(task_config: Mapping[str, Any]) -> str | None:
+    agent = task_config.get("agent")
+    if isinstance(agent, Mapping) and isinstance(agent.get("name"), str):
+        return agent["name"]
+    return None
+
+
+async def _run_gateway_spec(
+    actor: Any,
+    spec: GatewayRunSpec,
+    *,
+    session_sampling_params: dict[str, Any] | None,
+    log_root: Path | None,
+    default_model_name: str | None,
+) -> RunOutcome:
+    """Run one task through uni-agent's real task_runner against a gateway session."""
+    from uni_agent.framework import task_runner as uni_task_runner
+    from uni_agent.logging import sample_logging
+
+    log_path: str | None = None
+    if log_root is not None:
+        run_dir = Path(log_root) / spec.run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log_path = str(run_dir / "task.log")
+
+    started = time.time()
+    result = None
+    error: str | None = None
+    finalized = 0
+    try:
+        async with sample_logging(spec.run_id, log_path):
+            handle = await actor.create_session(spec.run_id, sampling_params=dict(session_sampling_params or {}))
+            try:
+                coro = uni_task_runner.run_task(
+                    session=handle,
+                    tools_kwargs={"task": spec.task_config},
+                    raw_prompt=spec.task_config.get("prompt"),
+                    sample_index=None,
+                    api_key="EMPTY",
+                    model_name=spec.model_name or default_model_name,
+                )
+                if spec.timeout_s is None:
+                    result = await coro
+                else:
+                    result = await asyncio.wait_for(coro, timeout=spec.timeout_s)
+            except BaseException:
+                try:
+                    await asyncio.shield(actor.abort_session(spec.run_id))
+                except Exception:
+                    logger.warning("session %s: abort failed", spec.run_id, exc_info=True)
+                raise
+            trajectories = await actor.finalize_session(spec.run_id)
+            finalized = len(trajectories)
+    except asyncio.TimeoutError:
+        error = f"run exceeded the timeout of {spec.timeout_s}s"
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        logger.exception("gateway run %s failed", spec.run_id)
+    ended = time.time()
+    return RunOutcome(
+        run_id=spec.run_id,
+        reward=result.reward if result is not None else None,
+        accuracy=result.accuracy if result is not None else None,
+        finished=result.finished if result is not None else None,
+        extra_info=json.loads(json.dumps(result.extra_info, default=str)) if result is not None else {},
+        error=error,
+        started_at=started,
+        ended_at=ended,
+        wall_s=ended - started,
+        log_path=log_path,
+        complete=error is None,
+        boundary_stats={"trajectories": finalized},
+    )
+
+
+def _gateway_stats_outcomes(
+    writer: RecordingWriter, specs: Sequence[GatewayRunSpec], outcomes: Sequence[RunOutcome], stats: dict[str, Any]
+) -> None:
+    for spec, outcome in zip(specs, outcomes, strict=True):
+        entry = dict(stats.get(spec.run_id, {}))
+        outcome.exchange_count = int(entry.get("matched", entry.get("exchanges", 0)))
+        if "trajectories" in (outcome.boundary_stats or {}):
+            entry.setdefault("trajectories", outcome.boundary_stats["trajectories"])
+        outcome.boundary_stats = entry
+        with contextlib.suppress(KeyError):
+            writer.run(spec.run_id).write_outcome(outcome)
+
+
+async def record_runs_gateway(
+    specs: Iterable[GatewayRunSpec],
+    *,
+    writer: RecordingWriter,
+    upstream_base: str,
+    model_name: str,
+    tokenizer_path: str | os.PathLike[str] | None = None,
+    tool_parser_name: str | None = "deepseek_v4",
+    hf_model_type: str | None = "deepseek_v4",
+    allowed_sampling_keys: Iterable[str] | None = None,
+    apply_chat_template_kwargs: Mapping[str, Any] | None = None,
+    bind_address: str | None = None,
+    log_root: Path | None = None,
+    concurrency: int = 1,
+    upstream_timeout: float = 900.0,
+    session_sampling_params: Mapping[str, Any] | None = None,
+    run_notes: Mapping[str, Any] | None = None,
+) -> list[RunOutcome]:
+    """Run specs through the real GatewayActor, recording at gateway<->llmserver."""
+    _gateway_bind(bind_address)
+    tokenizer = load_tokenizer(tokenizer_path)
+    if tokenizer is None:
+        raise ValueError("gateway record needs --tokenizer (tokenizer.json for the served model)")
+    config = build_gateway_actor_config(
+        tokenizer,
+        tool_parser_name=tool_parser_name,
+        hf_model_type=hf_model_type,
+        allowed_sampling_keys=allowed_sampling_keys,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+    )
+    inner = HttpCompletionsLLMServerClient(upstream_base, model_name, timeout=upstream_timeout)
+    backend = RecordingLLMClient(inner, writer, tokenizer=tokenizer, model_name=model_name)
+    actor = create_gateway_actor(config, backend)
+    await actor.start()
+    specs = list(specs)
+    notes = dict(run_notes or {})
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _run_one(spec: GatewayRunSpec) -> RunOutcome:
+        async with semaphore:
+            writer.begin_run(
+                RunMeta(
+                    run_id=spec.run_id,
+                    created_at=now_iso(),
+                    task_config=spec.task_config,
+                    model_name=spec.model_name or model_name,
+                    agent_name=_agent_name(spec.task_config),
+                    notes=notes,
+                )
+            )
+            return await _run_gateway_spec(
+                actor,
+                spec,
+                session_sampling_params=dict(session_sampling_params or {"temperature": 0.0, "max_tokens": 8192}),
+                log_root=log_root,
+                default_model_name=model_name,
+            )
+
+    try:
+        outcomes = list(await asyncio.gather(*(_run_one(spec) for spec in specs)))
+    finally:
+        with contextlib.suppress(Exception):
+            await actor.shutdown()
+        with contextlib.suppress(Exception):
+            await inner.close()
+    _gateway_stats_outcomes(writer, specs, outcomes, backend.stats())
+    return outcomes
+
+
+def build_gateway_replay_run_map(selected: Sequence[str], replicas: int) -> dict[str, str]:
+    if replicas < 1:
+        raise ValueError("replicas must be at least 1")
+    run_map: dict[str, str] = {}
+    for recorded_id in selected:
+        for k in range(1, replicas + 1):
+            replay_id = recorded_id if replicas == 1 else f"{recorded_id}-r{k}"
+            if replay_id in run_map:
+                raise ValueError(f"duplicate replay run id {replay_id!r}")
+            run_map[replay_id] = recorded_id
+    return run_map
+
+
+async def replay_runs_gateway(
+    recording: Recording,
+    *,
+    run_ids: Iterable[str] | None = None,
+    replicas: int = 1,
+    tokenizer_path: str | os.PathLike[str] | None = None,
+    tool_parser_name: str | None = "deepseek_v4",
+    hf_model_type: str | None = "deepseek_v4",
+    allowed_sampling_keys: Iterable[str] | None = None,
+    apply_chat_template_kwargs: Mapping[str, Any] | None = None,
+    bind_address: str | None = None,
+    log_root: Path | None = None,
+    concurrency: int = 1,
+    timeout_s: float | None = None,
+    pacing: bool = False,
+    session_sampling_params: Mapping[str, Any] | None = None,
+) -> tuple[list[RunOutcome], dict[str, str]]:
+    """Replay recorded runs through the real GatewayActor with no model at all."""
+    selected = list(run_ids) if run_ids is not None else recording.run_ids()
+    unknown = [run_id for run_id in selected if run_id not in recording.run_ids()]
+    if unknown:
+        raise ValueError(f"unknown recorded run id(s) {unknown}; available: {recording.run_ids()}")
+    run_map = build_gateway_replay_run_map(selected, replicas)
+    specs: list[GatewayRunSpec] = []
+    for replay_id, recorded_id in run_map.items():
+        meta = recording.run_meta(recorded_id)
+        specs.append(
+            GatewayRunSpec(
+                run_id=replay_id,
+                task_config=meta.task_config,
+                model_name=meta.model_name,
+                timeout_s=timeout_s,
+            )
+        )
+    if not specs:
+        raise ValueError("no runs selected for replay")
+
+    _gateway_bind(bind_address)
+    tokenizer = load_tokenizer(tokenizer_path)
+    if tokenizer is None:
+        raise ValueError("gateway replay needs --tokenizer (tokenizer.json for the served model)")
+    config = build_gateway_actor_config(
+        tokenizer,
+        tool_parser_name=tool_parser_name,
+        hf_model_type=hf_model_type,
+        allowed_sampling_keys=allowed_sampling_keys,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+    )
+    backend = ReplayLLMClient(recording, run_map=run_map, tokenizer=tokenizer, pacing=pacing)
+    actor = create_gateway_actor(config, backend)
+    await actor.start()
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _run_one(spec: GatewayRunSpec) -> RunOutcome:
+        async with semaphore:
+            outcome = await _run_gateway_spec(
+                actor,
+                spec,
+                session_sampling_params=dict(session_sampling_params or {"temperature": 0.0, "max_tokens": 8192}),
+                log_root=log_root,
+                default_model_name=spec.model_name,
+            )
+            return outcome
+
+    try:
+        outcomes = list(await asyncio.gather(*(_run_one(spec) for spec in specs)))
+        timing = backend.timing()
+        for outcome in outcomes:
+            outcome.timeline = timing.get(outcome.run_id, [])
+    finally:
+        with contextlib.suppress(Exception):
+            await actor.shutdown()
+    for spec, outcome in zip(specs, outcomes, strict=True):
+        entry = dict(backend.stats().get(spec.run_id, {}))
+        entry.setdefault("trajectories", (outcome.boundary_stats or {}).get("trajectories", 0))
+        outcome.exchange_count = int(entry.get("matched", 0))
+        outcome.boundary_stats = entry
+    return outcomes, run_map

@@ -502,3 +502,149 @@ def test_merge_metrics_replaces_system_and_resources(tmp_path) -> None:
     assert merged["collector_host"]["host"] == "server1"
     assert (xc_dir / "resources.jsonl").is_file()
     assert merged["trajectory"] == {"runs": 1}
+
+
+# ---------------------------------------------------------------------------
+# Gateway <-> LLMServer boundary adaptation
+# ---------------------------------------------------------------------------
+class _FakeTokenizer:
+    """Byte tokenizer: 1 char == 1 token id (good enough for digest tests)."""
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(chr(i) for i in ids)
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) for c in text]
+
+
+class _FakeInner:
+    def __init__(self, outputs):
+        self.outputs = list(outputs)
+        self.calls = []
+
+    async def generate(self, request_id, *, prompt_ids, sampling_params, **kw):
+        from uni_agent_replay.gateway import TokenOutputView
+
+        self.calls.append((request_id, list(prompt_ids), dict(sampling_params)))
+        o = self.outputs.pop(0)
+        return TokenOutputView(token_ids=o, stop_reason="completed")
+
+
+async def _make_gateway_recording(tmp_path):
+    from uni_agent_replay.gateway import RecordingLLMClient
+    from uni_agent_replay.models import Manifest, RunMeta, now_iso
+    from uni_agent_replay.store import RecordingWriter
+
+    tok = _FakeTokenizer()
+    writer = RecordingWriter(tmp_path, "gw-rec", Manifest.new("gw-rec", uni_agent_commit=None, plugin_version="t"))
+    writer.begin_run(RunMeta(run_id="r1", created_at=now_iso(), task_config={"name": "t"}))
+    inner = _FakeInner([[65, 66, 67], [68]])
+    rec = RecordingLLMClient(inner, writer, tokenizer=tok)
+    out1 = await rec.generate("r1", prompt_ids=[1, 2, 3], sampling_params={"temperature": 0.0, "max_tokens": 8})
+    out2 = await rec.generate("r1", prompt_ids=[1, 2, 3, 65, 66, 67, 9], sampling_params={"temperature": 0.0, "max_tokens": 8})
+    assert out1.token_ids == [65, 66, 67] and out2.token_ids == [68]
+    writer.finalize({})
+    from uni_agent_replay.store import Recording
+
+    return Recording.load(tmp_path, "gw-rec", verify=True), writer
+
+
+def test_gateway_request_summary_ignores_tool_result_text() -> None:
+    from uni_agent_replay.gateway import gateway_request_summary
+
+    tok = _FakeTokenizer()
+    a = gateway_request_summary(tok.encode("x<tool_result>one</tool_result>y"), {"temperature": 0}, tok)
+    b = gateway_request_summary(tok.encode("x<tool_result>two</tool_result>y"), {"temperature": 0}, tok)
+    c = gateway_request_summary(tok.encode("x<tool_result>one</tool_result>z"), {"temperature": 0}, tok)
+    assert a.kind == "gw-token-v1"
+    assert a.digest == b.digest
+    assert a.digest != c.digest
+
+
+def test_gateway_recording_client_writes_exchanges(tmp_path) -> None:
+    import asyncio
+
+    rec, _ = asyncio.run(_make_gateway_recording(tmp_path))
+    assert rec.run_ids() == ["r1"]
+    ex = rec.exchanges("r1")
+    assert [e.record.response_bytes > 0 for e in ex] == [True, True]
+    assert all(e.record.complete for e in ex)
+    assert all(e.record.path == "/gateway/generate" for e in ex)
+
+
+def test_gateway_replay_client_serves_and_counts(tmp_path) -> None:
+    import asyncio
+
+    from uni_agent_replay.gateway import ReplayLLMClient
+
+    rec, _ = asyncio.run(_make_gateway_recording(tmp_path))
+    backend = ReplayLLMClient(rec, run_map={"r1": "r1"}, tokenizer=_FakeTokenizer())
+    out = asyncio.run(
+        backend.generate("r1", prompt_ids=[1, 2, 3], sampling_params={"temperature": 0.0, "max_tokens": 8})
+    )
+    assert out.token_ids == [65, 66, 67]
+    out2 = asyncio.run(
+        backend.generate("r1", prompt_ids=[1, 2, 3, 65, 66, 67, 9], sampling_params={"temperature": 0.0, "max_tokens": 8})
+    )
+    assert out2.token_ids == [68]
+    stats = backend.stats()["r1"]
+    assert stats["total"] == 2 and stats["matched"] == 2 and stats["remaining"] == 0 and stats["misses"] == 0
+    # Extra request -> miss
+    try:
+        asyncio.run(backend.generate("r1", prompt_ids=[9], sampling_params={"temperature": 0.0, "max_tokens": 8}))
+        raise AssertionError("expected replay miss")
+    except RuntimeError as exc:
+        assert "replay miss" in str(exc)
+    assert backend.stats()["r1"]["misses"] == 1
+    assert len(backend.timing()["r1"]) == 2
+
+
+def test_gateway_replay_client_replays_retry_skip(tmp_path) -> None:
+    import asyncio
+
+    from uni_agent_replay.gateway import ReplayLLMClient
+    from uni_agent_replay.models import ExchangeRecord, Manifest, RunMeta, now_iso
+    from uni_agent_replay.store import RecordingWriter
+
+    tok = _FakeTokenizer()
+    writer = RecordingWriter(tmp_path, "gw-retry", Manifest.new("gw-retry", uni_agent_commit=None, plugin_version="t"))
+    rw = writer.begin_run(RunMeta(run_id="r1", created_at=now_iso(), task_config={}))
+    body = b'{"request_id":"r1"}'
+    from uni_agent_replay.canonical import sha256_bytes
+    from uni_agent_replay.gateway import gateway_request_summary
+
+    s = gateway_request_summary([1, 2], {"temperature": 0.0}, tok)
+    def mk(idx, start, done, token):
+        blob = ('{"token_ids":[' + str(token) + '],"stop_reason":"completed"}').encode()
+        return ExchangeRecord(index=idx, method="POST", path="/gateway/generate", summary_kind=s.kind, summary=s.digest,
+                              request_bytes=len(body), request_sha256=sha256_bytes(body), request_content_type="application/json",
+                              response_status=200, response_bytes=len(blob), response_sha256=sha256_bytes(blob),
+                              response_content_type="application/json", response_content_encoding=None,
+                              started_at=start, request_done_at=start, upstream_started_at=start, upstream_done_at=done,
+                              complete=True), blob
+    r0, b0 = mk(0, 1.0, 10.0, 1)
+    r1, b1 = mk(1, 5.0, 12.0, 2)   # retry starts before r0 finished -> r0 is superseded
+    for r, b in ((r0, b0), (r1, b1)):
+        p = rw.blobs_dir / f"resp-{r.index:06d}.bin"
+        p.write_bytes(b)
+        (rw.blobs_dir / f"req-{r.index:06d}.bin").write_bytes(body)
+        rw._records.append(r)
+    rw._next_index = 2
+    writer.finalize({})
+    from uni_agent_replay.store import Recording
+
+    rec = Recording.load(tmp_path, "gw-retry", verify=True)
+    backend = ReplayLLMClient(rec, run_map={"r1": "r1"}, tokenizer=tok)
+    out = asyncio.run(backend.generate("r1", prompt_ids=[1, 2], sampling_params={"temperature": 0.0}))
+    assert out.token_ids == [2]  # the consumed (non-retry) attempt
+    st = backend.stats()["r1"]
+    assert st["skipped_retries"] == 1 and st["total"] == 1 and st["matched"] == 1
+
+
+def test_http_completions_url_normalization() -> None:
+    from uni_agent_replay.gateway import completions_url
+
+    assert completions_url("http://h:8080/v1") == "http://h:8080/v1/completions"
+    assert completions_url("http://h:8080/v1/") == "http://h:8080/v1/completions"
+    assert completions_url("http://h:8080/v1/chat/completions") == "http://h:8080/v1/completions"
+    assert completions_url("http://h:8080") == "http://h:8080/v1/completions"
