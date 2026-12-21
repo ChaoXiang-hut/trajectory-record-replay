@@ -199,7 +199,64 @@ class SystemSampler:
             write_bps += w
         return {"read_bps": round(read_bps, 1), "write_bps": round(write_bps, 1), "by_device": by_device}
 
+    def _probe_files(self) -> dict[str, Path]:
+        base = self.out_path.parent if self.out_path is not None else Path(".")
+        return {
+            "per_sandbox": base / "per_sandbox.jsonl",
+            "cgroup_slots": base / "cgroup_slots.jsonl",
+            "resources": base / "resources.jsonl",
+        }
+
+    def _write_probe_files(self) -> None:
+        files = self._probe_files()
+        files["per_sandbox"].parent.mkdir(parents=True, exist_ok=True)
+        with files["per_sandbox"].open("w", encoding="utf-8") as fh:
+            for row in self._probe_raw:
+                ts = row.get("ts")
+                for srow in row.get("sandbox_rows") or []:
+                    fh.write(json.dumps({"ts": ts, **srow}, ensure_ascii=False, default=str) + "\n")
+        with files["cgroup_slots"].open("w", encoding="utf-8") as fh:
+            for row in self._probe_raw:
+                if row.get("slot_count"):
+                    fh.write(
+                        json.dumps({"ts": row.get("ts"), "slots": row.get("slots") or []}, ensure_ascii=False, default=str)
+                        + "\n"
+                    )
+        with files["resources"].open("w", encoding="utf-8") as fh:
+            for row in self._probe_raw:
+                fh.write(
+                    json.dumps({k: v for k, v in row.items() if k != "sandbox_rows"}, ensure_ascii=False, default=str)
+                    + "\n"
+                )
+
+    def _probe_sample(self, ts: float, interval_s: float) -> dict[str, Any]:
+        """Run the AgentEnv probe synchronously (called from a worker thread)."""
+        if self._probe is None:
+            return {}
+        try:
+            return self._probe.sample(ts, interval_s)
+        except Exception as exc:  # never break trajectory collection
+            logger.debug("resource probe failed: %r", exc)
+            return {}
+
+    def resource_summary(self) -> dict[str, Any] | None:
+        """Aggregate the probe samples (cgroup / oversub / sandboxes)."""
+        if self._probe is None:
+            return None
+        from .trajectory import summarize_resources
+
+        return summarize_resources(self._probe_raw, sandbox_lifetimes=self._probe.sandbox_lifetimes())
+
     def _record(self, sample: dict[str, Any]) -> None:
         self.samples.append(sample)
         if self._fh is not None:
             self._fh.write(json.dumps(sample, separators=(",", ":")) + "\n")
+        if self._probe is not None:
+            ts = float(sample.get("ts") or time.time())
+            interval = (ts - self._last_ts) if self._last_ts is not None else self.interval_s
+            self._last_ts = ts
+            probe_row = self._probe_sample(ts, max(interval, 1e-3))
+            if probe_row:
+                probe_row["ts"] = ts
+                self._probe_raw.append(probe_row)
+                sample["probe"] = {k: v for k, v in probe_row.items() if k != "sandbox_rows"}
