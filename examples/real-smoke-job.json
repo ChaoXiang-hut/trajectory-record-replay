@@ -1,0 +1,43 @@
+{
+  "model_name": "deepseek-flash",
+  "timeout_s": 300,
+  "imports": [
+    "uni_agent_replay.smoke"
+  ],
+  "runs": [
+    {
+      "run_id": "real-smoke-0001",
+      "task": {
+        "name": "replay_smoke",
+        "sandbox": {
+          "provider": "docker",
+          "image": "uni-demo:python312"
+        },
+        "agent": {
+          "name": "react",
+          "max_steps": 10,
+          "tools": [
+            {
+              "name": "str_replace_editor"
+            },
+            {
+              "name": "submit"
+            }
+          ],
+          "sampling_params_override": {
+            "temperature": 0.0
+          }
+        },
+        "prompt": [
+          {
+            "role": "user",
+            "content": "Create the file /tmp/replay-smoke/hello.txt with exactly the content 'replay-smoke-ok' (no trailing newline). Use the absolute path /tmp/replay-smoke/hello.txt. Then view it to verify. Then finish."
+          }
+        ],
+        "workdir": "/tmp/replay-smoke",
+        "file_name": "hello.txt",
+        "expected_content": "replay-smoke-ok"
+      }
+    }
+  ]
+}
