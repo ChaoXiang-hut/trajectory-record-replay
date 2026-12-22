@@ -192,7 +192,11 @@ def summarize_exchange_records(
         up_started = r.get("upstream_started_at")
         up_done = r.get("upstream_done_at")
         idx = r.get("index")
-        wall = _ms(up_done - up_started) if isinstance(up_started, (int, float)) and isinstance(up_done, (int, float)) else None
+        wall = (
+            _ms(up_done - up_started)
+            if isinstance(up_started, (int, float)) and isinstance(up_done, (int, float))
+            else None
+        )
         if wall is not None:
             model_wall_ms.append(wall)
         status = r.get("response_status")
@@ -242,7 +246,12 @@ def summarize_exchange_records(
             # No monotonic anchor on the exchange record: approximate TTFT as
             # total wall time minus the streaming decode span measured from the
             # response chunks (when chunk timing is present).
-            if isinstance(chunks, list) and len(chunks) > 1 and isinstance(chunks[0], dict) and isinstance(chunks[-1], dict):
+            if (
+                isinstance(chunks, list)
+                and len(chunks) > 1
+                and isinstance(chunks[0], dict)
+                and isinstance(chunks[-1], dict)
+            ):
                 m0, m1 = chunks[0].get("m"), chunks[-1].get("m")
                 if isinstance(m0, (int, float)) and isinstance(m1, (int, float)) and m1 >= m0:
                     decode = round((m1 - m0) / 1e6, 2)
@@ -330,16 +339,17 @@ def summarize_run_dir(run_dir: Path, *, with_blobs: bool = True) -> dict[str, An
                 pass
     reader = None
     if with_blobs:
+
         def _read_blob(index: int) -> bytes:
             return (run_dir / "blobs" / f"resp-{index:06d}.bin").read_bytes()
+
         reader = _read_blob
     summary = summarize_exchange_records(records, read_blob=reader)
     summary["run_id"] = run_dir.name
     # optional DSH session logs copied from the sandbox
-    sessions = [
-        parse_session_jsonl(p)
-        for p in sorted(run_dir.glob("dsh_sessions/**/*.session.jsonl"))
-    ] + [parse_session_jsonl(p) for p in sorted(run_dir.glob("dsh_sessions/**/session.jsonl"))]
+    sessions = [parse_session_jsonl(p) for p in sorted(run_dir.glob("dsh_sessions/**/*.session.jsonl"))] + [
+        parse_session_jsonl(p) for p in sorted(run_dir.glob("dsh_sessions/**/session.jsonl"))
+    ]
     if sessions:
         summary["dsh_sessions"] = sessions
     return summary
@@ -484,9 +494,7 @@ def parse_session_jsonl(events_or_path: list[dict[str, Any]] | Path | str) -> di
         "tool_calls": len(tool_events),
         "tool_errors": sum(1 for te in tool_events if te["is_error"]),
         "tool_time_ms": dist(durations),
-        "by_tool": {
-            tname: {"calls": len(vals), **dist(vals)} for tname, vals in sorted(by_tool.items())
-        },
+        "by_tool": {tname: {"calls": len(vals), **dist(vals)} for tname, vals in sorted(by_tool.items())},
         "steps_ms": dist(step_durations),
     }
 
@@ -506,7 +514,9 @@ def _vals(rows: list[dict[str, Any]], getter) -> list[float]:
     return out
 
 
-def summarize_resources(rows: list[dict[str, Any]], *, sandbox_lifetimes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def summarize_resources(
+    rows: list[dict[str, Any]], *, sandbox_lifetimes: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """Aggregate AgentEnv resource probe samples (cgroup / slots / fc / API)."""
     rows = [r for r in rows if isinstance(r, dict)]
     cgroup_rows = [r.get("cgroup") or {} for r in rows]
@@ -523,9 +533,13 @@ def summarize_resources(rows: list[dict[str, Any]], *, sandbox_lifetimes: list[d
             "swap_current_bytes": dist(_vals(cgroup_rows, lambda c: c.get("swap_current_bytes"))),
             "throttle_pct_delta": dist(_vals(cgroup_rows, lambda c: c.get("throttle_pct_delta"))),
             "nr_throttled_total": round(sum(_vals(cgroup_rows, lambda c: c.get("nr_throttled"))), 0),
-            "oom_kills_total": round(sum(_vals(cgroup_rows, lambda c: (c.get("memory_events") or {}).get("oom_kill"))), 0),
+            "oom_kills_total": round(
+                sum(_vals(cgroup_rows, lambda c: (c.get("memory_events") or {}).get("oom_kill"))), 0
+            ),
             "cpu_max": next((c.get("cpu_max") for c in cgroup_rows if c.get("cpu_max")), None),
-            "memory_max_bytes": next((c.get("memory_max_bytes") for c in cgroup_rows if c.get("memory_max_bytes")), None),
+            "memory_max_bytes": next(
+                (c.get("memory_max_bytes") for c in cgroup_rows if c.get("memory_max_bytes")), None
+            ),
         },
         "firecracker": {
             "procs": dist(_vals(fc_rows, lambda f: f.get("count"))),
@@ -540,7 +554,9 @@ def summarize_resources(rows: list[dict[str, Any]], *, sandbox_lifetimes: list[d
             "cpu_nr_throttled_max": max(_vals(slot_rows, lambda s: s.get("cpu_nr_throttled")), default=None),
             "cpu_throttled_usec_max": max(_vals(slot_rows, lambda s: s.get("cpu_throttled_usec")), default=None),
             "memory_current_bytes_max": max(_vals(slot_rows, lambda s: s.get("memory_current_bytes")), default=None),
-            "oom_kill_max": max(_vals(slot_rows, lambda s: (s.get("memory_events") or {}).get("oom_kill")), default=None),
+            "oom_kill_max": max(
+                _vals(slot_rows, lambda s: (s.get("memory_events") or {}).get("oom_kill")), default=None
+            ),
         },
         "oversub": {
             "sandbox_count": dist(_vals(rows, lambda r: r.get("sandbox_count"))),
@@ -768,6 +784,9 @@ def summarize_dsh_sessions_dir(root: Path) -> dict[str, Any]:
         "steps": steps,
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
-        "by_tool": {k: {"sessions": len(v), "mean_of_session_means_ms": round(sum(v) / len(v), 2) if v else None} for k, v in sorted(by_tool.items())},
+        "by_tool": {
+            k: {"sessions": len(v), "mean_of_session_means_ms": round(sum(v) / len(v), 2) if v else None}
+            for k, v in sorted(by_tool.items())
+        },
         "sessions": sessions,
     }

@@ -219,7 +219,9 @@ class SystemSampler:
             for row in self._probe_raw:
                 if row.get("slot_count"):
                     fh.write(
-                        json.dumps({"ts": row.get("ts"), "slots": row.get("slots") or []}, ensure_ascii=False, default=str)
+                        json.dumps(
+                            {"ts": row.get("ts"), "slots": row.get("slots") or []}, ensure_ascii=False, default=str
+                        )
                         + "\n"
                     )
         with files["resources"].open("w", encoding="utf-8") as fh:

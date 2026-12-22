@@ -195,22 +195,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="merge a host-side collector_summary.json (system/resources from the AgentEnv host) into a summary.json",
     )
     merge.add_argument("--summary", type=Path, required=True, help="summary.json written by record/replay")
-    merge.add_argument("--host-summary", type=Path, required=True, help="collector_summary.json from the 113 host daemon")
+    merge.add_argument(
+        "--host-summary", type=Path, required=True, help="collector_summary.json from the 113 host daemon"
+    )
     merge.add_argument("--out", type=Path, default=None, help="write merged summary here (default: in place)")
-    merge.add_argument("--no-out-dir", action="store_true", help="do not copy the host JSONL samples next to summary.json")
+    merge.add_argument(
+        "--no-out-dir", action="store_true", help="do not copy the host JSONL samples next to summary.json"
+    )
 
-    gw_record = sub.add_parser("gw-record", help="record via the real uni-agent GatewayActor (gateway<->llmserver boundary)")
+    gw_record = sub.add_parser(
+        "gw-record", help="record via the real uni-agent GatewayActor (gateway<->llmserver boundary)"
+    )
     _add_gateway_common_args(gw_record)
     gw_record.add_argument("--job", type=Path, default=None)
     gw_record.add_argument("--recording-id", default=None)
     gw_record.add_argument("--dataset", type=Path, default=None)
-    gw_record.add_argument("--upstream", required=True, help="vLLM OpenAI-compatible base URL, e.g. http://host:8080/v1")
+    gw_record.add_argument(
+        "--upstream", required=True, help="vLLM OpenAI-compatible base URL, e.g. http://host:8080/v1"
+    )
     gw_record.add_argument("--model-name", default=None)
     gw_record.add_argument("--timeout", type=float, default=None)
-    gw_record.add_argument("--tokenizer", default=os.environ.get("GATEWAY_TOKENIZER_PATH"), help="tokenizer.json path (or directory) for the served model")
+    gw_record.add_argument(
+        "--tokenizer",
+        default=os.environ.get("GATEWAY_TOKENIZER_PATH"),
+        help="tokenizer.json path (or directory) for the served model",
+    )
     gw_record.add_argument("--tool-parser", default="deepseek_v4")
     gw_record.add_argument("--hf-model-type", default="deepseek_v4")
-    gw_record.add_argument("--bind-address", default=None, help="UNI_AGENT_GATEWAY_BIND_ADDRESS (host the gateway binds)")
+    gw_record.add_argument(
+        "--bind-address", default=None, help="UNI_AGENT_GATEWAY_BIND_ADDRESS (host the gateway binds)"
+    )
     gw_record.add_argument("--upstream-timeout", type=float, default=900.0)
     gw_record.add_argument("--session-temperature", type=float, default=0.0)
     gw_record.add_argument("--session-max-tokens", type=int, default=8192)
@@ -766,7 +780,6 @@ async def _cmd_verify(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-
 def runner_commit() -> str | None:
     from . import runner
 
@@ -860,7 +873,9 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
     from . import runner
     from .store import Recording
 
-    recording = await asyncio.to_thread(Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify)
+    recording = await asyncio.to_thread(
+        Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify
+    )
     for run_id in recording.run_ids():
         _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
     metrics_dir = args.metrics_dir or (args.log_root / f"metrics-{args.recording_id}")
@@ -912,7 +927,10 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
             "replay", summarize_trajectory("replay", outcomes), outcomes, None, recording=recording
         )
         report["metrics"] = build_summary(
-            "replay", recording_id=recording.recording_id, system=summarize_samples(sampler.samples), trajectory=trajectory
+            "replay",
+            recording_id=recording.recording_id,
+            system=summarize_samples(sampler.samples),
+            trajectory=trajectory,
         )
         resources = sampler.resource_summary()
         if resources is not None:
