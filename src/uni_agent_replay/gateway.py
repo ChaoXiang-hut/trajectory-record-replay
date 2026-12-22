@@ -767,6 +767,7 @@ async def replay_runs_gateway(
     concurrency: int = 1,
     timeout_s: float | None = None,
     pacing: bool = False,
+    pacing_max_s: float = 120.0,
     session_sampling_params: Mapping[str, Any] | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
     """Replay recorded runs through the real GatewayActor with no model at all."""
@@ -800,7 +801,9 @@ async def replay_runs_gateway(
         allowed_sampling_keys=allowed_sampling_keys,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
     )
-    backend = ReplayLLMClient(recording, run_map=run_map, tokenizer=tokenizer, pacing=pacing)
+    backend = ReplayLLMClient(
+        recording, run_map=run_map, tokenizer=tokenizer, pacing=pacing, pacing_max_s=pacing_max_s
+    )
     actor = create_gateway_actor(config, backend)
     await actor.start()
     semaphore = asyncio.Semaphore(max(1, concurrency))

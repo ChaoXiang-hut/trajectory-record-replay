@@ -246,6 +246,14 @@ def build_parser() -> argparse.ArgumentParser:
     gw_replay.add_argument("--enable-thinking", action="store_true")
     gw_replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
     gw_replay.add_argument("--pacing", action="store_true")
+    gw_replay.add_argument(
+        "--pacing-max-s", type=float, default=120.0, help="cap on a single paced model delay (default 120 s)"
+    )
+    gw_replay.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="replay recordings whose manifest is not complete (drops exchanges that never completed)",
+    )
     gw_replay.add_argument("--no-verify", action="store_true")
     gw_replay.add_argument("--timeout", type=float, default=None)
 
@@ -628,7 +636,11 @@ async def _cmd_replay(args: argparse.Namespace) -> int:
     from .store import Recording
 
     recording = await asyncio.to_thread(
-        Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify
+        Recording.load,
+        args.recordings_dir,
+        args.recording_id,
+        verify=not args.no_verify,
+        allow_incomplete=args.allow_incomplete,
     )
     for run_id in recording.run_ids():
         _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
@@ -760,7 +772,11 @@ async def _cmd_verify(args: argparse.Namespace) -> int:
     from .store import Recording
 
     recording = await asyncio.to_thread(
-        Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify
+        Recording.load,
+        args.recordings_dir,
+        args.recording_id,
+        verify=not args.no_verify,
+        allow_incomplete=args.allow_incomplete,
     )
     report = json.loads(args.report.read_text(encoding="utf-8"))
     if report.get("recording_id") != recording.recording_id:
@@ -874,7 +890,11 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
     from .store import Recording
 
     recording = await asyncio.to_thread(
-        Recording.load, args.recordings_dir, args.recording_id, verify=not args.no_verify
+        Recording.load,
+        args.recordings_dir,
+        args.recording_id,
+        verify=not args.no_verify,
+        allow_incomplete=args.allow_incomplete,
     )
     for run_id in recording.run_ids():
         _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
@@ -896,6 +916,7 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
             concurrency=args.concurrency,
             timeout_s=args.timeout,
             pacing=args.pacing,
+            pacing_max_s=args.pacing_max_s,
             session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
         )
     report: dict[str, Any] = {"recording_id": recording.recording_id, "run_map": run_map, "runs": [], "passed": True}

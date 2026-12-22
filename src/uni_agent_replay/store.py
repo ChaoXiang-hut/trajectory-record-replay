@@ -344,19 +344,34 @@ class Recording:
             raise KeyError(f"unknown run {run_id!r} in recording {self.recording_id}") from None
 
     def read_request(self, run_id: str, index: int) -> bytes:
-        return self.exchanges(run_id)[index].request_blob.read_bytes()
+        return self._exchange_by_index(run_id, index).request_blob.read_bytes()
 
     def read_response(self, run_id: str, index: int) -> bytes:
-        return self.exchanges(run_id)[index].response_blob.read_bytes()
+        return self._exchange_by_index(run_id, index).response_blob.read_bytes()
+
+    def _exchange_by_index(self, run_id: str, index: int) -> LoadedExchange:
+        for exchange in self.exchanges(run_id):
+            if exchange.record.index == index:
+                return exchange
+        raise KeyError(f"run {run_id!r}: no exchange with index {index}")
 
     @classmethod
-    def load(cls, root: Path, recording_id: str, *, verify: bool = True) -> Recording:
+    def load(cls, root: Path, recording_id: str, *, verify: bool = True, allow_incomplete: bool = False) -> Recording:
+        """Load a recording.
+
+        ``allow_incomplete=True`` tolerates runs whose manifest entry is not
+        complete (e.g. a run whose upstream request failed and was retried, so
+        the failed attempt has no response blob). Exchanges that never
+        completed are dropped from the replay state (they have no response to
+        serve); the retry attempts remain. A recording whose manifest is
+        complete behaves exactly as before.
+        """
         validate_run_id(recording_id)  # also guards Path(root) / recording_id against traversal
         base = Path(root) / recording_id
         manifest = Manifest.from_dict(_read_json(base / _MANIFEST_FILE))
         if manifest.schema_version != SCHEMA_VERSION:
             raise ValueError(f"unsupported recording schema {manifest.schema_version} (expected {SCHEMA_VERSION})")
-        if not manifest.complete:
+        if not manifest.complete and not allow_incomplete:
             raise ValueError(f"recording {recording_id!r} is not complete")
 
         exchanges: dict[str, list[LoadedExchange]] = {}
@@ -376,8 +391,16 @@ class Recording:
                     except (ValueError, TypeError) as exc:
                         raise ValueError(f"{exchanges_path}:{line_no}: corrupt exchange record: {exc}") from exc
             records.sort(key=lambda r: r.index)
-            if [r.index for r in records] != list(range(len(records))):
-                raise ValueError(f"run {run_id}: exchange indices are not contiguous")
+            if allow_incomplete:
+                # Drop attempts that never completed (no response blob); keep
+                # the original index so blob file names (req/resp-NNNNNN.bin)
+                # still resolve.
+                records = [r for r in records if r.complete]
+                if not records:
+                    continue
+            else:
+                if [r.index for r in records] != list(range(len(records))):
+                    raise ValueError(f"run {run_id}: exchange indices are not contiguous")
             loaded = [LoadedExchange(record=r, run_dir=run_dir) for r in records]
             for exchange in loaded:
                 _verify_blobs(run_id, exchange, verify=verify)

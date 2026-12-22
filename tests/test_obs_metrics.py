@@ -910,3 +910,87 @@ def test_gw_tasks_eval_parsing_helpers() -> None:
     assert gw_tasks._evaluate_reward(meta2, log)["resolved"] is False
     script = gw_tasks._eval_script({"test_patch": "diff --git a/x\n+++ b/tests/test_a.py\n", "base_commit": "abc", "test_cmd": "pytest -q"}, "/workspace/repo")
     assert "git apply" in script and "SWE_REWARD_START_7f3a" in script and "pytest -q tests/test_a.py" in script
+
+
+def test_replay_client_pacing_max_s(tmp_path) -> None:
+    import asyncio
+    import time
+
+    from uni_agent_replay.gateway import ReplayLLMClient
+    from uni_agent_replay.models import Manifest, RunMeta, now_iso
+    from uni_agent_replay.store import Recording, RecordingWriter
+
+    tok = _FakeTokenizer()
+    writer = RecordingWriter(tmp_path, "gw-pace", Manifest.new("gw-pace", uni_agent_commit=None, plugin_version="t"))
+    from uni_agent_replay.gateway import RecordingLLMClient, TokenOutputView
+
+    class _SlowInner:
+        async def generate(self, request_id, *, prompt_ids, sampling_params, **kw):
+            return TokenOutputView(token_ids=[1, 2], stop_reason="completed")
+
+    writer.begin_run(RunMeta(run_id="r1", created_at=now_iso(), task_config={}))
+    rec_client = RecordingLLMClient(_SlowInner(), writer, tokenizer=tok)
+    asyncio.run(rec_client.generate("r1", prompt_ids=[1, 2], sampling_params={"temperature": 0.0}))
+    writer.finalize({})
+    rec = Recording.load(tmp_path, "gw-pace", verify=True)
+    # make the recorded exchange look like it took 1.0 s
+    ex_rec = rec.exchanges("r1")[0].record
+    assert ex_rec.complete
+    # monkeypatch a synthetic long latency via a tiny wrapper recording
+
+    backend = ReplayLLMClient(rec, run_map={"r1": "r1"}, tokenizer=tok, pacing=True, pacing_max_s=0.05)
+    # patch the record latency to 5 s
+    rec.exchanges("r1")[0].record.__dict__["upstream_started_at"] = 0.0
+    rec.exchanges("r1")[0].record.__dict__["started_at"] = 0.0
+    rec.exchanges("r1")[0].record.__dict__["upstream_done_at"] = 5.0
+    t0 = time.monotonic()
+    asyncio.run(backend.generate("r1", prompt_ids=[1, 2], sampling_params={"temperature": 0.0}))
+    dt = time.monotonic() - t0
+    assert 0.03 <= dt < 0.5, dt  # capped at 0.05 s
+    assert backend.timing()["r1"][0]["pacing_pause_ms"] >= 30
+
+
+def test_load_allow_incomplete_drops_unfinished_attempts(tmp_path) -> None:
+
+    from uni_agent_replay.canonical import sha256_bytes
+    from uni_agent_replay.models import ExchangeRecord, Manifest, RunMeta, now_iso
+    from uni_agent_replay.store import Recording, RecordingWriter
+
+    writer = RecordingWriter(tmp_path, "gw-inc", Manifest.new("gw-inc", uni_agent_commit=None, plugin_version="t"))
+    rw = writer.begin_run(RunMeta(run_id="r1", created_at=now_iso(), task_config={}))
+    body = b'{"request_id":"r1"}'
+    ok_blob = b'{"token_ids":[7],"stop_reason":"completed"}'
+    # idx 0: failed attempt (retry=True, complete=False, no response blob)
+    # idx 1: successful retry (complete=True)
+    r0 = ExchangeRecord(index=0, method="POST", path="/gateway/generate", summary_kind="gw-token-v1", summary="S",
+                        request_bytes=len(body), request_sha256=sha256_bytes(body), request_content_type="application/json",
+                        response_status=200, response_bytes=0, response_sha256="", response_content_type="application/json",
+                        response_content_encoding=None, started_at=0.0, request_done_at=0.0, upstream_started_at=0.0,
+                        upstream_done_at=None, complete=False, error="upstream TimeoutError", attempt=1, retry=True)
+    r1 = ExchangeRecord(index=1, method="POST", path="/gateway/generate", summary_kind="gw-token-v1", summary="S",
+                        request_bytes=len(body), request_sha256=sha256_bytes(body), request_content_type="application/json",
+                        response_status=200, response_bytes=len(ok_blob), response_sha256=sha256_bytes(ok_blob),
+                        response_content_type="application/json", response_content_encoding=None, started_at=1.0,
+                        request_done_at=1.0, upstream_started_at=1.0, upstream_done_at=2.0, complete=True, attempt=2, retry=False)
+    rw._records = [r0, r1]
+    rw._next_index = 2
+    rw.blobs_dir.mkdir(parents=True, exist_ok=True)
+    (rw.blobs_dir / "req-000000.bin").write_bytes(body)
+    (rw.blobs_dir / "resp-000001.bin").write_bytes(ok_blob)
+    (rw.blobs_dir / "req-000001.bin").write_bytes(body)
+    writer.finalize({})
+    import json as _json
+    manifest = _json.load(open(tmp_path / "gw-inc" / "manifest.json", encoding="utf-8"))
+    assert manifest["complete"] is False
+    # default load rejects the incomplete recording
+    try:
+        Recording.load(tmp_path, "gw-inc")
+        raise AssertionError("expected ValueError for incomplete recording")
+    except ValueError:
+        pass
+    rec = Recording.load(tmp_path, "gw-inc", verify=False, allow_incomplete=True)
+    ex = rec.exchanges("r1")
+    assert len(ex) == 1 and ex[0].record.index == 1
+    assert rec.read_response("r1", 1) == ok_blob
+    # renumbered lookup: index-1 still resolves
+    assert rec.read_request("r1", 1) == body
