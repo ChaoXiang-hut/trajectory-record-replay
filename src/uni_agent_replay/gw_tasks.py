@@ -77,7 +77,7 @@ async def _collect_dsh_sessions(sandbox: Any, dest_dir: Path) -> list[str]:
     script = (
         "for f in " + DSH_SESSIONS_GLOB + "; do "
         '[ -f "$f" ] || continue; '
-        "printf '\\n@@DSH_FILE@@%s\\n' \"$f\"; cat \"$f\"; done"
+        'printf \'\\n@@DSH_FILE@@%s\\n\' "$f"; cat "$f"; done'
     )
     result = await sandbox.exec_shell(script, timeout=60)
     out = getattr(result, "stdout", "") or ""
@@ -212,25 +212,29 @@ def _eval_script(meta: dict[str, Any], workdir: str) -> str:
             p = line[6:].strip()
             if p and p not in test_files:
                 test_files.append(p)
-    reset_cmd = f"git checkout {base_commit} {' '.join(test_files)}" if test_files and base_commit else "echo skip-reset"
+    reset_cmd = (
+        f"git checkout {base_commit} {' '.join(test_files)}" if test_files and base_commit else "echo skip-reset"
+    )
     test_cmd = meta.get("test_cmd") or "pytest -q"
     if isinstance(test_cmd, list):
         test_cmd = " ".join(test_cmd)
     if test_files:
         test_cmd = test_cmd + " " + " ".join(test_files)
-    return "\n".join([
-        "#!/bin/bash",
-        "set -uxo pipefail",
-        f"cd {workdir}",
-        f"git config --global --add safe.directory {workdir}",
-        reset_cmd,
-        f"cat > /tmp/test_patch.diff <<'EOF_PATCH_7f3a'\n{test_patch}\nEOF_PATCH_7f3a",
-        "git apply -v /tmp/test_patch.diff || true",
-        f"echo '{_START_MARK}'",
-        test_cmd,
-        f"echo '{_END_MARK}'",
-        reset_cmd,
-    ])
+    return "\n".join(
+        [
+            "#!/bin/bash",
+            "set -uxo pipefail",
+            f"cd {workdir}",
+            f"git config --global --add safe.directory {workdir}",
+            reset_cmd,
+            f"cat > /tmp/test_patch.diff <<'EOF_PATCH_7f3a'\n{test_patch}\nEOF_PATCH_7f3a",
+            "git apply -v /tmp/test_patch.diff || true",
+            f"echo '{_START_MARK}'",
+            test_cmd,
+            f"echo '{_END_MARK}'",
+            reset_cmd,
+        ]
+    )
 
 
 async def _run_eval(meta: dict[str, Any], sandbox: Any, workdir: str, eval_timeout: float) -> dict[str, Any]:

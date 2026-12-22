@@ -653,7 +653,11 @@ async def _run_gateway_spec(
         wall_s=ended - started,
         log_path=log_path,
         complete=error is None,
-        boundary_stats={"trajectories": finalized, "agent_wall_s": round(agent_wall, 3), "finalize_s": round(finalize_s, 3)},
+        boundary_stats={
+            "trajectories": finalized,
+            "agent_wall_s": round(agent_wall, 3),
+            "finalize_s": round(finalize_s, 3),
+        },
     )
 
 
@@ -801,9 +805,7 @@ async def replay_runs_gateway(
         allowed_sampling_keys=allowed_sampling_keys,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
     )
-    backend = ReplayLLMClient(
-        recording, run_map=run_map, tokenizer=tokenizer, pacing=pacing, pacing_max_s=pacing_max_s
-    )
+    backend = ReplayLLMClient(recording, run_map=run_map, tokenizer=tokenizer, pacing=pacing, pacing_max_s=pacing_max_s)
     actor = create_gateway_actor(config, backend)
     await actor.start()
     semaphore = asyncio.Semaphore(max(1, concurrency))

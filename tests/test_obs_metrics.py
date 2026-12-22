@@ -887,7 +887,7 @@ def test_gw_tasks_eval_parsing_helpers() -> None:
         tasks.Task = _Task
         tasks.TaskConfig = _TaskConfig
         tasks.TaskResult = _TaskResult
-        reg.register_task = lambda name: (lambda cls: cls)
+        reg.register_task = lambda name: lambda cls: cls
         uni.tasks = tasks
         sys.modules["uni_agent"] = uni
         sys.modules["uni_agent.tasks"] = tasks
@@ -903,12 +903,18 @@ def test_gw_tasks_eval_parsing_helpers() -> None:
     status = gw_tasks._parse_pytest_log(log)
     assert status["tests/test_a.py::test_one"] == "PASSED"
     assert status["tests/test_a.py::test_two"] == "FAILED"
-    meta = {"FAIL_TO_PASS": ["tests/test_a.py::test_one"], "PASS_TO_PASS": ["tests/test_a.py::test_three", "tests/test_a.py::test_four"]}
+    meta = {
+        "FAIL_TO_PASS": ["tests/test_a.py::test_one"],
+        "PASS_TO_PASS": ["tests/test_a.py::test_three", "tests/test_a.py::test_four"],
+    }
     rep = gw_tasks._evaluate_reward(meta, log)
     assert rep["resolved"] is True and rep["fail_to_pass_ok"] and rep["pass_to_pass_ok"]
     meta2 = {"FAIL_TO_PASS": ["tests/test_a.py::test_two"], "PASS_TO_PASS": []}
     assert gw_tasks._evaluate_reward(meta2, log)["resolved"] is False
-    script = gw_tasks._eval_script({"test_patch": "diff --git a/x\n+++ b/tests/test_a.py\n", "base_commit": "abc", "test_cmd": "pytest -q"}, "/workspace/repo")
+    script = gw_tasks._eval_script(
+        {"test_patch": "diff --git a/x\n+++ b/tests/test_a.py\n", "base_commit": "abc", "test_cmd": "pytest -q"},
+        "/workspace/repo",
+    )
     assert "git apply" in script and "SWE_REWARD_START_7f3a" in script and "pytest -q tests/test_a.py" in script
 
 
@@ -962,16 +968,51 @@ def test_load_allow_incomplete_drops_unfinished_attempts(tmp_path) -> None:
     ok_blob = b'{"token_ids":[7],"stop_reason":"completed"}'
     # idx 0: failed attempt (retry=True, complete=False, no response blob)
     # idx 1: successful retry (complete=True)
-    r0 = ExchangeRecord(index=0, method="POST", path="/gateway/generate", summary_kind="gw-token-v1", summary="S",
-                        request_bytes=len(body), request_sha256=sha256_bytes(body), request_content_type="application/json",
-                        response_status=200, response_bytes=0, response_sha256="", response_content_type="application/json",
-                        response_content_encoding=None, started_at=0.0, request_done_at=0.0, upstream_started_at=0.0,
-                        upstream_done_at=None, complete=False, error="upstream TimeoutError", attempt=1, retry=True)
-    r1 = ExchangeRecord(index=1, method="POST", path="/gateway/generate", summary_kind="gw-token-v1", summary="S",
-                        request_bytes=len(body), request_sha256=sha256_bytes(body), request_content_type="application/json",
-                        response_status=200, response_bytes=len(ok_blob), response_sha256=sha256_bytes(ok_blob),
-                        response_content_type="application/json", response_content_encoding=None, started_at=1.0,
-                        request_done_at=1.0, upstream_started_at=1.0, upstream_done_at=2.0, complete=True, attempt=2, retry=False)
+    r0 = ExchangeRecord(
+        index=0,
+        method="POST",
+        path="/gateway/generate",
+        summary_kind="gw-token-v1",
+        summary="S",
+        request_bytes=len(body),
+        request_sha256=sha256_bytes(body),
+        request_content_type="application/json",
+        response_status=200,
+        response_bytes=0,
+        response_sha256="",
+        response_content_type="application/json",
+        response_content_encoding=None,
+        started_at=0.0,
+        request_done_at=0.0,
+        upstream_started_at=0.0,
+        upstream_done_at=None,
+        complete=False,
+        error="upstream TimeoutError",
+        attempt=1,
+        retry=True,
+    )
+    r1 = ExchangeRecord(
+        index=1,
+        method="POST",
+        path="/gateway/generate",
+        summary_kind="gw-token-v1",
+        summary="S",
+        request_bytes=len(body),
+        request_sha256=sha256_bytes(body),
+        request_content_type="application/json",
+        response_status=200,
+        response_bytes=len(ok_blob),
+        response_sha256=sha256_bytes(ok_blob),
+        response_content_type="application/json",
+        response_content_encoding=None,
+        started_at=1.0,
+        request_done_at=1.0,
+        upstream_started_at=1.0,
+        upstream_done_at=2.0,
+        complete=True,
+        attempt=2,
+        retry=False,
+    )
     rw._records = [r0, r1]
     rw._next_index = 2
     rw.blobs_dir.mkdir(parents=True, exist_ok=True)
@@ -980,6 +1021,7 @@ def test_load_allow_incomplete_drops_unfinished_attempts(tmp_path) -> None:
     (rw.blobs_dir / "req-000001.bin").write_bytes(body)
     writer.finalize({})
     import json as _json
+
     manifest = _json.load(open(tmp_path / "gw-inc" / "manifest.json", encoding="utf-8"))
     assert manifest["complete"] is False
     # default load rejects the incomplete recording
