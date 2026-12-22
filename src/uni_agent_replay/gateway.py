@@ -597,13 +597,20 @@ async def _run_gateway_spec(
     result = None
     error: str | None = None
     finalized = 0
+    run_task_ended: float | None = None
     try:
         async with sample_logging(spec.run_id, log_path):
             handle = await actor.create_session(spec.run_id, sampling_params=dict(session_sampling_params or {}))
+            task_cfg = dict(spec.task_config)
+            if log_root is not None:
+                # Tell the task (gw_tasks) where to drop the DSH session trace copy.
+                # Recorded in run.json; replay ignores unknown fields at load, and
+                # the value is only a destination path for telemetry.
+                task_cfg["dsh_sessions_dir"] = str(Path(log_root) / spec.run_id / "dsh_sessions")
             try:
                 coro = uni_task_runner.run_task(
                     session=handle,
-                    tools_kwargs={"task": spec.task_config},
+                    tools_kwargs={"task": task_cfg},
                     raw_prompt=spec.task_config.get("prompt"),
                     sample_index=None,
                     api_key="EMPTY",
@@ -619,6 +626,7 @@ async def _run_gateway_spec(
                 except Exception:
                     logger.warning("session %s: abort failed", spec.run_id, exc_info=True)
                 raise
+            run_task_ended = time.time()
             trajectories = await actor.finalize_session(spec.run_id)
             finalized = len(trajectories)
     except asyncio.TimeoutError:
@@ -627,6 +635,12 @@ async def _run_gateway_spec(
         error = f"{type(exc).__name__}: {exc}"
         logger.exception("gateway run %s failed", spec.run_id)
     ended = time.time()
+    # Telemetry split (all wall clock, time.time()):
+    #   agent_wall_s = run started -> run_task returned (armed agent finished; no finalize)
+    #   finalize_s   = run_task returned -> finalize_session done (gateway session finalize)
+    #   wall_s       = run started -> run ended (total; equals outcome.wall_s)
+    agent_wall = (run_task_ended - started) if run_task_ended is not None else (ended - started)
+    finalize_s = (ended - run_task_ended) if run_task_ended is not None else 0.0
     return RunOutcome(
         run_id=spec.run_id,
         reward=result.reward if result is not None else None,
@@ -639,7 +653,7 @@ async def _run_gateway_spec(
         wall_s=ended - started,
         log_path=log_path,
         complete=error is None,
-        boundary_stats={"trajectories": finalized},
+        boundary_stats={"trajectories": finalized, "agent_wall_s": round(agent_wall, 3), "finalize_s": round(finalize_s, 3)},
     )
 
 

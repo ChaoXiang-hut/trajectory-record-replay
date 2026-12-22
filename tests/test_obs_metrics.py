@@ -860,3 +860,53 @@ def test_http_completions_url_normalization() -> None:
     assert completions_url("http://h:8080/v1/") == "http://h:8080/v1/completions"
     assert completions_url("http://h:8080/v1/chat/completions") == "http://h:8080/v1/completions"
     assert completions_url("http://h:8080") == "http://h:8080/v1/completions"
+
+
+def test_gw_tasks_eval_parsing_helpers() -> None:
+    """Parsing/pytest-log helpers of gw_tasks (pure functions, no uni-agent import needed)."""
+    import sys
+    import types
+
+    # stub uni_agent so gw_tasks can be imported without the framework
+    if "uni_agent" not in sys.modules:
+        uni = types.ModuleType("uni_agent")
+        tasks = types.ModuleType("uni_agent.tasks")
+        reg = types.ModuleType("uni_agent.tasks.registry")
+
+        class _Task:
+            pass
+
+        class _TaskConfig:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        class _TaskResult:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        tasks.Task = _Task
+        tasks.TaskConfig = _TaskConfig
+        tasks.TaskResult = _TaskResult
+        reg.register_task = lambda name: (lambda cls: cls)
+        uni.tasks = tasks
+        sys.modules["uni_agent"] = uni
+        sys.modules["uni_agent.tasks"] = tasks
+        sys.modules["uni_agent.tasks.registry"] = reg
+    from uni_agent_replay import gw_tasks
+
+    log = (
+        "tests/test_a.py::test_one PASSED\n"
+        "tests/test_a.py::test_two FAILED\n"
+        "tests/test_a.py::test_three PASSED [ 50%]\n"
+        "tests/test_a.py::test_four SKIPPED\n"
+    )
+    status = gw_tasks._parse_pytest_log(log)
+    assert status["tests/test_a.py::test_one"] == "PASSED"
+    assert status["tests/test_a.py::test_two"] == "FAILED"
+    meta = {"FAIL_TO_PASS": ["tests/test_a.py::test_one"], "PASS_TO_PASS": ["tests/test_a.py::test_three", "tests/test_a.py::test_four"]}
+    rep = gw_tasks._evaluate_reward(meta, log)
+    assert rep["resolved"] is True and rep["fail_to_pass_ok"] and rep["pass_to_pass_ok"]
+    meta2 = {"FAIL_TO_PASS": ["tests/test_a.py::test_two"], "PASS_TO_PASS": []}
+    assert gw_tasks._evaluate_reward(meta2, log)["resolved"] is False
+    script = gw_tasks._eval_script({"test_patch": "diff --git a/x\n+++ b/tests/test_a.py\n", "base_commit": "abc", "test_cmd": "pytest -q"}, "/workspace/repo")
+    assert "git apply" in script and "SWE_REWARD_START_7f3a" in script and "pytest -q tests/test_a.py" in script
