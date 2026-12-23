@@ -339,13 +339,20 @@ class ReplayLLMClient:
         self._pacing_max_s = pacing_max_s
         self._replay_errors = replay_errors
         # Wall-clock pacing (optional): align the replay with the recorded
-        # wall timeline instead of sleeping the recorded service time per call.
+        # request timeline (relative to each run's first model call) instead of
+        # sleeping the recorded service time per call; preserves inter-request
+        # gaps, retry back-off and retry timing.
         self._pace_wall = False
         self._pace_offset_s = 0.0
-        self._record_start: dict[str, float | None] = {}
+        self._pace_anchor: dict[
+            str, tuple[float, float]
+        ] = {}  # replay_id -> (replay_first_arrival, rec_first_started_at)
+        self._rec_first_started: dict[str, float] = {}
         for replay_id, recorded_id in self._run_map.items():
-            oc = recording.outcome(recorded_id)
-            self._record_start[replay_id] = getattr(oc, "started_at", None) if oc else None
+            exchanges = recording.exchanges(recorded_id)
+            starts = [e.record.started_at for e in exchanges if isinstance(e.record.started_at, (int, float))]
+            if starts:
+                self._rec_first_started[replay_id] = min(starts)
 
     def enable_wall_pacing(self, *, offset_s: float = 0.0) -> None:
         """Serve each response at ``recorded.started_at + offset_s`` (wall-clock pacing).
@@ -412,10 +419,16 @@ class ReplayLLMClient:
 
         pause_ms = 0.0
         if self._pace_wall:
-            # Wall-clock pacing: serve at recorded request start (+offset).
-            rec_start = self._record_start.get(replay_id)
-            if rec_start is not None and isinstance(record.started_at, (int, float)):
-                delay = (rec_start + record.started_at) - arrived + self._pace_offset_s
+            # Wall-clock pacing: align this run's request timeline to the
+            # recording's, anchored at the first model call of the run.
+            rec_first = self._rec_first_started.get(replay_id)
+            if rec_first is not None and isinstance(record.started_at, (int, float)):
+                anchor = self._pace_anchor.get(replay_id)
+                if anchor is None:
+                    anchor = (arrived, rec_first)
+                    self._pace_anchor[replay_id] = anchor
+                target = anchor[0] + (record.started_at - anchor[1]) + self._pace_offset_s
+                delay = target - arrived
                 if delay > 0:
                     t0 = time.monotonic()
                     await asyncio.sleep(delay)
