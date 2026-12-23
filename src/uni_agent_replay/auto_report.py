@@ -70,6 +70,8 @@ CHART_FILES = [
     "09_model_latency_over_time.png",
     "13_exchanges_vs_duration.png",
     "16_stage_overall_share.png",
+    "16b_stage_p50_share.png",
+    "16c_stage_p95_share.png",
     "17_stage_mean_per_run.png",
     "18_e2e_time_composition_style1.png",
     "20_eval_time_distribution.png",
@@ -277,6 +279,14 @@ def _pct(values: list[float], p: float) -> float | None:
     if not vals:
         return None
     return round(vals[min(len(vals) - 1, int(round((len(vals) - 1) * p)))], 2)
+
+
+def _pct_n(values: list[Any], p: float) -> float:
+    """Nearest-rank percentile over numeric values (0.0 when empty)."""
+    vals = sorted(float(v) for v in values if isinstance(v, (int, float)))
+    if not vals:
+        return 0.0
+    return vals[min(len(vals) - 1, max(0, int(round((len(vals) - 1) * p))))]
 
 
 # ---------------------------------------------------------------------------
@@ -773,15 +783,25 @@ def _write_tables(data: dict[str, Any], out: Path) -> None:
         }
         if stage_rows
         else {},
-        "per_run_p50_s": {
-            k: round(statistics.median([float(r.get(k) or 0.0) for r in stage_rows]), 2) for k in STAGE_KEYS
-        }
+        "per_run_p50_s": {k: round(_pct_n([float(r.get(k) or 0.0) for r in stage_rows], 0.50), 2) for k in STAGE_KEYS}
+        if stage_rows
+        else {},
+        "per_run_p95_s": {k: round(_pct_n([float(r.get(k) or 0.0) for r in stage_rows], 0.95), 2) for k in STAGE_KEYS}
+        if stage_rows
+        else {},
+        "per_run_p99_s": {k: round(_pct_n([float(r.get(k) or 0.0) for r in stage_rows], 0.99), 2) for k in STAGE_KEYS}
         if stage_rows
         else {},
         "per_run_max_s": {k: round(max([float(r.get(k) or 0.0) for r in stage_rows]), 2) for k in STAGE_KEYS}
         if stage_rows
         else {},
     }
+    # share of p50 / p95 stage times (each stat normalised to its own 8-stage sum)
+    for stat_key, tag in (("per_run_p50_s", "p50"), ("per_run_p95_s", "p95")):
+        tot = sum(float(stage_overall[stat_key][k]) for k in STAGE_KEYS) or 1.0
+        stage_overall[f"shares_pct_{tag}"] = {
+            k: round(100.0 * float(stage_overall[stat_key][k]) / tot, 4) for k in STAGE_KEYS
+        }
     (out / "stage_overall.json").write_text(json.dumps(stage_overall, indent=2, ensure_ascii=False), encoding="utf-8")
     data["stage_overall"] = stage_overall
 
@@ -1229,64 +1249,73 @@ def draw_charts(
     ax.set_title(f"{title_mode}: exchanges vs wall duration (green=resolved, red=unresolved)")
     save(fig, "13_exchanges_vs_duration.png")
 
-    # 16 overall shares (donut + log bars)
+    # 16 overall shares (donut + log bars): total, p50, p95
     so = data["stage_overall"]
-    totals = so["totals_s"]
-    grand = totals["wall_s"] or 1.0
-    vals = [float(totals[k]) for k, _, _ in CHART_STAGE_LABELS]
-    colors = [c for _, _, c in CHART_STAGE_LABELS]
     labels = [lbl for _, lbl, _ in CHART_STAGE_LABELS]
-    pcts = [100.0 * v / grand for v in vals]
-    fig = plt.figure(figsize=(13, 6.4))
-    gs = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.0])
-    ax = fig.add_subplot(gs[0, 0])
-    wedges, _ = ax.pie(
-        vals,
-        colors=colors,
-        startangle=90,
-        counterclock=False,
-        wedgeprops={"width": 0.36, "edgecolor": "white", "linewidth": 1.5},
-    )
-    ax.text(0, 0.08, "total wall", ha="center", va="center", fontsize=12, fontweight="bold")
-    ax.text(0, -0.12, f"{grand / 60:.1f} min\n({grand / 3600:.2f} h)", ha="center", va="center", fontsize=12)
-    ax.set_title(
-        f"{rid} {title_mode}: 8-stage wall-time composition ({len(data['stage_rows'])} runs)", fontsize=12.5, pad=12
-    )
-    for wdg, _l, p in zip(wedges, labels, pcts, strict=True):
-        if p >= 4.0:
-            ang = (wdg.theta2 + wdg.theta1) / 2.0
-            ax.text(
-                np.cos(np.deg2rad(ang)) * 0.82,
-                np.sin(np.deg2rad(ang)) * 0.82,
-                f"{p:.2f}%",
-                ha="center",
-                va="center",
-                fontsize=10,
-                fontweight="bold",
-                color="#333333",
-            )
-    ax2 = fig.add_subplot(gs[0, 1])
-    yy = np.arange(len(CHART_STAGE_LABELS))[::-1]
-    ax2.barh(yy, vals, color=colors)
-    ax2.set_xscale("log")
-    ax2.set_yticks(yy)
-    ax2.set_yticklabels(labels, fontsize=9.5)
-    ax2.set_xlabel("seconds (log)")
-    ax2.set_xlim(0.5, grand * 5)
-    ax2.set_title("stage totals and share", fontsize=12.5, pad=12)
-    ax2.grid(axis="x", alpha=0.3)
-    for yi, (_l, v, p) in zip(yy, zip(labels, vals, pcts, strict=True), strict=True):
-        ax2.text(max(v, 0.5) * 1.25, yi, f"{v:,.1f} s / {v / 60:,.1f} min ({p:.2f}%)", va="center", fontsize=8.5)
-    fig.suptitle(
-        f"{rid} {len(data['stage_rows'])} concurrent end-to-end {mode}: 8-stage wall-time composition",
-        fontsize=14,
-        fontweight="bold",
-        y=0.98,
-    )
-    fig.tight_layout(rect=(0, 0.04, 1, 0.94))
-    fig.savefig(fig_dir / "16_stage_overall_share.png")
-    plt.close(fig)
-    written.append("16_stage_overall_share.png")
+    colors = [c for _, _, c in CHART_STAGE_LABELS]
+    grand_total = float(so["totals_s"]["wall_s"]) or 1.0
+    for stat_key, _share_key, fname, what, _ in (
+        ("totals_s", "shares_pct", "16_stage_overall_share.png", "total wall", ""),
+        ("per_run_p50_s", "shares_pct_p50", "16b_stage_p50_share.png", "per-run p50", ""),
+        ("per_run_p95_s", "shares_pct_p95", "16c_stage_p95_share.png", "per-run p95", ""),
+    ):
+        vals = [float(so[stat_key].get(k, 0.0)) for k, _, _ in CHART_STAGE_LABELS]
+        grand = grand_total if stat_key == "totals_s" else (sum(vals) or 1.0)
+        pcts = [100.0 * v / grand for v in vals]
+        fig = plt.figure(figsize=(13, 6.4))
+        gs = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.0])
+        ax = fig.add_subplot(gs[0, 0])
+        wedges, _ = ax.pie(
+            vals if sum(vals) > 0 else [1],
+            colors=colors,
+            startangle=90,
+            counterclock=False,
+            wedgeprops={"width": 0.36, "edgecolor": "white", "linewidth": 1.5},
+        )
+        ax.text(0, 0.08, what, ha="center", va="center", fontsize=12, fontweight="bold")
+        if stat_key == "totals_s":
+            center_txt = f"{grand / 60:.1f} min\\n({grand / 3600:.2f} h)"
+        else:
+            center_txt = f"{grand:.1f} s\\n(sum of 8 stage {what.split()[-1]}s)"
+        ax.text(0, -0.12, center_txt, ha="center", va="center", fontsize=11)
+        ax.set_title(
+            f"{rid} {title_mode}: 8-stage composition ({what}, {len(data['stage_rows'])} runs)", fontsize=12.5, pad=12
+        )
+        for wdg, _l, p in zip(wedges, labels, pcts, strict=True):
+            if p >= 4.0:
+                ang = (wdg.theta2 + wdg.theta1) / 2.0
+                ax.text(
+                    np.cos(np.deg2rad(ang)) * 0.82,
+                    np.sin(np.deg2rad(ang)) * 0.82,
+                    f"{p:.2f}%",
+                    ha="center",
+                    va="center",
+                    fontsize=10,
+                    fontweight="bold",
+                    color="#333333",
+                )
+        ax2 = fig.add_subplot(gs[0, 1])
+        yy = np.arange(len(CHART_STAGE_LABELS))[::-1]
+        ax2.barh(yy, vals, color=colors)
+        ax2.set_xscale("log")
+        ax2.set_yticks(yy)
+        ax2.set_yticklabels(labels, fontsize=9.5)
+        ax2.set_xlabel("seconds (log)")
+        ax2.set_xlim(min(0.5, max(0.01, min(vals) * 0.5)), max(vals) * 5 or 1.0)
+        ax2.set_title(f"stage {what} and share", fontsize=12.5, pad=12)
+        ax2.grid(axis="x", alpha=0.3)
+        for yi, (_l, v, p) in zip(yy, zip(labels, vals, pcts, strict=True), strict=True):
+            ax2.text(max(v, 0.01) * 1.25, yi, f"{v:,.2f} s ({p:.2f}%)", va="center", fontsize=8.5)
+        fig.suptitle(
+            f"{rid} {len(data['stage_rows'])} concurrent end-to-end {mode}: 8-stage wall-time composition ({what})",
+            fontsize=14,
+            fontweight="bold",
+            y=0.98,
+        )
+        fig.tight_layout(rect=(0, 0.04, 1, 0.94))
+        fig.savefig(fig_dir / fname)
+        plt.close(fig)
+        written.append(fname)
 
     # 17 mean per run
     mean = so["per_run_mean_s"]
