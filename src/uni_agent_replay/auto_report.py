@@ -818,6 +818,24 @@ def analyze(
                     comp_tok += int(usage.get("completion_tokens") or 0)
                 except Exception:
                     pass
+        if mode == "replay":
+            # In replay the recording's exchange timestamps are NOT the replay's
+            # own latency: the replay client serves each response from
+            # outcome.timeline (waiting the paced delay). Use the replay's real
+            # wait (started_at -> served_at) so 8 stages add up to replay wall
+            # and finalize is not driven negative/zero.
+            tl_events = [e for e in (getattr(outcome, "timeline", None) or []) if isinstance(e, dict)]
+            if tl_events:
+                r_lat: list[float] = []
+                gw_model = 0.0
+                for ev in tl_events:
+                    st_, sv = ev.get("started_at"), ev.get("served_at")
+                    if isinstance(st_, (int, float)) and isinstance(sv, (int, float)):
+                        dt = max(0.0, sv - st_)
+                        r_lat.append(dt)
+                        gw_model += dt
+                        exch_latency.append((st_, dt))
+                lat_s = r_lat
         all_model_lat.extend(lat_s)
         started = float(outcome.started_at or 0.0)
         t_create = tl.get("create_ok")
