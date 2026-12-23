@@ -301,6 +301,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="high-fidelity wall-clock pacing: serve each recorded response at its recorded request time "
         "(reproduces retry gaps / DSH back-off too); mutually exclusive with --pacing",
     )
+    gw_replay.add_argument(
+        "--replay-eval",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="run the reward evaluation inside the replay sandbox after the agent finishes "
+        "(promotes gw_swe_task recordings to gw_swe_eval_task and backfills eval metadata "
+        "from the SWE-rebench instance pool); default on, use --no-replay-eval to skip",
+    )
+    gw_replay.add_argument(
+        "--pool-json",
+        type=Path,
+        default=None,
+        help="SWE-rebench instance pool JSON used to backfill eval metadata for replay-eval "
+        "(default: /xc_work/instances_pool.json or /home/xc/xc_work/instances_pool.json)",
+    )
     gw_replay.add_argument("--no-verify", action="store_true")
     gw_replay.add_argument("--timeout", type=float, default=None)
 
@@ -1036,13 +1051,25 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
             pacing_max_s=args.pacing_max_s,
             replay_errors=args.replay_errors,
             pace_wall=args.pace_wall,
+            replay_eval=getattr(args, "replay_eval", True),
+            pool_path=getattr(args, "pool_json", None),
             session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
             sandbox_tag=sandbox_tag,
         )
     report: dict[str, Any] = {"recording_id": recording.recording_id, "run_map": run_map, "runs": [], "passed": True}
+    replay_eval = bool(getattr(args, "replay_eval", True))
     for outcome in outcomes:
         recorded = recording.outcome(run_map[outcome.run_id])
         diffs = runner.compare_outcomes(recorded, outcome)
+        rec_task = recording.run_meta(run_map[outcome.run_id]).task_config or {}
+        rec_name = rec_task.get("name")
+        eval_info = (outcome.extra_info or {}).get("eval")
+        if replay_eval and rec_name != "gw_swe_eval_task":
+            # recorded reward came from the agent-only task (reward = finished);
+            # the replayed reward is now the eval result, so do not flag the
+            # semantic change itself as a mismatch - the eval result is reported
+            # separately under extra_info.eval / eval fields.
+            diffs = [d for d in diffs if not d.startswith(("reward:", "accuracy:"))]
         report["runs"].append(
             {
                 "run_id": outcome.run_id,
@@ -1059,6 +1086,8 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
                 "wall_s": outcome.wall_s,
                 "extra_info": outcome.extra_info,
                 "timeline": outcome.timeline,
+                "eval": eval_info,
+                "recorded_task": rec_name,
                 "diffs": diffs,
             }
         )

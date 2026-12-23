@@ -350,7 +350,7 @@ class ReplayLLMClient:
         self._rec_first_started: dict[str, float] = {}
         for replay_id, recorded_id in self._run_map.items():
             exchanges = recording.exchanges(recorded_id)
-            starts = [e.record.started_at for e in exchanges if isinstance(e.record.started_at, (int, float))]
+            starts = [e.record.started_at for e in exchanges if isinstance(e.record.started_at, int | float)]
             if starts:
                 self._rec_first_started[replay_id] = min(starts)
 
@@ -422,7 +422,7 @@ class ReplayLLMClient:
             # Wall-clock pacing: align this run's request timeline to the
             # recording's, anchored at the first model call of the run.
             rec_first = self._rec_first_started.get(replay_id)
-            if rec_first is not None and isinstance(record.started_at, (int, float)):
+            if rec_first is not None and isinstance(record.started_at, int | float):
                 anchor = self._pace_anchor.get(replay_id)
                 if anchor is None:
                     anchor = (arrived, rec_first)
@@ -704,6 +704,76 @@ def session_replay_id(recorded_id: str, replica: int, replicas: int) -> str:
     return recorded_id if replicas == 1 else f"{recorded_id}-r{replica}"
 
 
+_EVAL_META_KEYS = (
+    "instance_id",
+    "repo",
+    "base_commit",
+    "test_patch",
+    "test_cmd",
+    "FAIL_TO_PASS",
+    "PASS_TO_PASS",
+)
+
+_DEFAULT_POOL_PATHS = (
+    "/xc_work/instances_pool.json",
+    "/home/xc/xc_work/instances_pool.json",
+    "/home/xc/simplified-traj-record-replay/instances_pool.json",
+)
+
+
+def _load_instance_pool(pool_path: str | os.PathLike[str] | None) -> dict[str, dict[str, Any]]:
+    """Index the SWE-rebench instance pool by template name and run_id."""
+    path_candidates = [Path(pool_path)] if pool_path else [Path(p) for p in _DEFAULT_POOL_PATHS]
+    for path in path_candidates:
+        try:
+            if not path.is_file():
+                continue
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        index: dict[str, dict[str, Any]] = {}
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                for key in (item.get("template"), item.get("run_id"), item.get("instance_id")):
+                    if isinstance(key, str) and key:
+                        index.setdefault(key, item)
+        return index
+    return {}
+
+
+def with_replay_eval(
+    task_config: Mapping[str, Any], *, pool: Mapping[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Return a task config that computes the reward after replaying the agent.
+
+    * ``gw_swe_task`` (agent only) -> ``gw_swe_eval_task`` (agent + reward).
+    * Missing eval metadata (test_patch/base_commit/FAIL_TO_PASS/PASS_TO_PASS)
+      is backfilled from the SWE-rebench pool by sandbox template, so
+      recordings that only carried the agent prompt can still be evaluated.
+    """
+    cfg = json.loads(json.dumps(task_config, default=str))
+    meta = dict(cfg.get("metadata") or {}) if isinstance(cfg.get("metadata"), dict) else {}
+    if not meta.get("test_patch"):
+        sandbox = cfg.get("sandbox") or {}
+        kwargs = sandbox.get("sandbox_kwargs") if isinstance(sandbox, dict) else {}
+        template = kwargs.get("template") if isinstance(kwargs, dict) else None
+        item = pool.get(template) if (pool and isinstance(template, str)) else None
+        if isinstance(item, dict):
+            for key in _EVAL_META_KEYS:
+                if item.get(key) is not None and meta.get(key) is None:
+                    meta[key] = item[key]
+    if all(meta.get(k) for k in ("test_patch", "base_commit")) and (
+        meta.get("FAIL_TO_PASS") or meta.get("PASS_TO_PASS")
+    ):
+        cfg["name"] = "gw_swe_eval_task"
+        cfg["metadata"] = meta
+        cfg.setdefault("eval_timeout", 600.0)
+        cfg.setdefault("save_dsh_sessions", True)
+    return cfg
+
+
 async def _run_gateway_spec(
     actor: Any,
     spec: GatewayRunSpec,
@@ -910,22 +980,34 @@ async def replay_runs_gateway(
     pacing_max_s: float = 0.0,
     replay_errors: bool = False,
     pace_wall: bool = False,
+    replay_eval: bool = True,
+    pool_path: str | os.PathLike[str] | None = None,
     session_sampling_params: Mapping[str, Any] | None = None,
     sandbox_tag: str | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
-    """Replay recorded runs through the real GatewayActor with no model at all."""
+    """Replay recorded runs through the real GatewayActor with no model at all.
+
+    ``replay_eval`` (default on) re-runs the reward evaluation inside the replay
+    sandbox after the agent finishes: recorded ``gw_swe_task`` runs (agent only)
+    are promoted to ``gw_swe_eval_task`` and their eval metadata is backfilled
+    from the SWE-rebench instance pool when the recording did not carry it.
+    """
     selected = list(run_ids) if run_ids is not None else recording.run_ids()
     unknown = [run_id for run_id in selected if run_id not in recording.run_ids()]
     if unknown:
         raise ValueError(f"unknown recorded run id(s) {unknown}; available: {recording.run_ids()}")
     run_map = build_gateway_replay_run_map(selected, replicas)
+    pool = _load_instance_pool(pool_path) if replay_eval else {}
     specs: list[GatewayRunSpec] = []
     for replay_id, recorded_id in run_map.items():
         meta = recording.run_meta(recorded_id)
+        task_cfg = meta.task_config
+        if replay_eval:
+            task_cfg = with_replay_eval(task_cfg, pool=pool)
         specs.append(
             GatewayRunSpec(
                 run_id=replay_id,
-                task_config=with_sandbox_metadata(meta.task_config, tag=sandbox_tag, run_id=replay_id),
+                task_config=with_sandbox_metadata(task_cfg, tag=sandbox_tag, run_id=replay_id),
                 model_name=meta.model_name,
                 timeout_s=timeout_s,
             )
