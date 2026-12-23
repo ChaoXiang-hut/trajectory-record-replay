@@ -1493,16 +1493,12 @@ def draw_charts(
         # startup value label (not a separate bar; not part of the 8-stage shares)
         ov_ = data.get("overall") or {}
         cs = ov_.get("create_server_s") or {}
-        dt_ = ov_.get("destroy_tail_s") or {}
         if stat_key == "totals_s":
             cs_val = cs.get("sum")
-            dt_val = dt_.get("sum")
         elif stat_key == "per_run_p50_s":
             cs_val = cs.get("p50")
-            dt_val = dt_.get("p50")
         else:
             cs_val = cs.get("p95")
-            dt_val = dt_.get("p95")
         fig = plt.figure(figsize=(13, 6.4))
         gs = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.0])
         ax = fig.add_subplot(gs[0, 0])
@@ -1549,8 +1545,6 @@ def draw_charts(
             txt = f"{v:,.2f} s ({p:.2f}%)"
             if _l == labels[0] and isinstance(cs_val, (int, float)) and cs_val > 0:
                 txt += f"   |   create_server {float(cs_val):.3f} s (server launch)"
-            if _l == labels[-1] and isinstance(dt_val, (int, float)) and dt_val > 0:
-                txt += f"   |   destroy_tail {float(dt_val):.3f} s (colleague)"
             ax2.text(max(v, 0.01) * 1.25, yi, txt, va="center", fontsize=8.5)
         fig.suptitle(
             f"{rid} {len(data['stage_rows'])} concurrent end-to-end {mode}: 8-stage wall-time composition ({what})",
