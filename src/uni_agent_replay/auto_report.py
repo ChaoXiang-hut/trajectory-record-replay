@@ -828,8 +828,8 @@ def analyze(
             if tl_events:
                 r_lat: list[float] = []
                 gw_model = 0.0
-                for ev in tl_events:
-                    st_, sv = ev.get("started_at"), ev.get("served_at")
+                for tl_ev in tl_events:
+                    st_, sv = tl_ev.get("started_at"), tl_ev.get("served_at")
                     if isinstance(st_, (int, float)) and isinstance(sv, (int, float)):
                         dt = max(0.0, sv - st_)
                         r_lat.append(dt)
