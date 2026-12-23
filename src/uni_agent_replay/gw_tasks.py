@@ -109,6 +109,20 @@ class GWSweTaskConfig(TaskConfig):
     test_cmd: str | None = None
     FAIL_TO_PASS: Any = None
     PASS_TO_PASS: Any = None
+    reward_backend: str = Field(
+        default="uni_agent",
+        description="reward backend: 'uni_agent' (dispatch on reward_dataset; default), "
+        "'swe_rebench' (uni-agent swe_rebench reward), 'terminal_bench' (uni-agent terminal_bench "
+        "verifier), or 'legacy' (plugin's own gw_tasks eval)",
+    )
+    reward_dataset: str | None = Field(
+        default=None,
+        description="uni-agent task family used for reward (swe_rebench / terminal_bench / ...); "
+        "defaults to metadata['dataset'] or auto-detected from the metadata shape",
+    )
+    skip_eval_if_unfinished: bool = Field(
+        default=False, description="skip reward evaluation when the agent did not finish normally"
+    )
 
 
 def _install_session_proxy(task: Any, dest: Path) -> dict[str, Any]:
@@ -255,9 +269,106 @@ async def _run_eval(meta: dict[str, Any], sandbox: Any, workdir: str, eval_timeo
     return report
 
 
+def _looks_like_swe_rebench(meta: dict[str, Any]) -> bool:
+    return bool(
+        meta.get("test_patch") and meta.get("base_commit") and (meta.get("FAIL_TO_PASS") or meta.get("PASS_TO_PASS"))
+    )
+
+
+def _looks_like_terminal_bench(meta: dict[str, Any]) -> bool:
+    return bool(meta.get("tests_archive") and meta.get("verifier_timeout") is not None)
+
+
+def resolve_reward_backend(cfg: GWSweTaskConfig) -> tuple[str, str | None]:
+    """Resolve ``(backend, dataset_family)`` from the task config.
+
+    ``reward_backend`` defaults to ``uni_agent``: the reward is computed by
+    uni-agent's own task family.  The family comes from ``reward_dataset``,
+    ``metadata['dataset']`` or is auto-detected from the metadata shape
+    (swe-rebench metadata has test_patch/base_commit/FAIL_TO_PASS;
+    terminal-bench metadata has tests_archive/verifier_timeout).  Explicit
+    ``legacy`` keeps the plugin's own pytest-file eval.
+    """
+    backend = (cfg.reward_backend or "uni_agent").strip().lower()
+    meta = cfg.metadata if isinstance(cfg.metadata, dict) else {}
+    family = (cfg.reward_dataset or meta.get("dataset") or "").strip().lower() or None
+    if backend in ("uni_agent", "uni-agent"):
+        if family is None:
+            if _looks_like_swe_rebench(meta):
+                family = "swe_rebench"
+            elif _looks_like_terminal_bench(meta):
+                family = "terminal_bench"
+        if family is None:
+            raise ValueError(
+                "reward_backend='uni_agent' needs metadata['dataset'] or reward_dataset "
+                "(e.g. 'swe_rebench' or 'terminal_bench')"
+            )
+        return "uni_agent", family
+    return backend, family
+
+
+async def _prepare_swe_rebench_sandbox(meta: dict[str, Any], sandbox: Any, workdir: str) -> dict[str, Any]:
+    """Adapt the swb template layout to what uni-agent swe_rebench reward expects.
+
+    The swb-* templates put the repo at ``/workspace/<repo>`` while
+    ``uni_agent.tasks.swe_rebench.reward`` hard-codes ``cd /testbed`` (and runs
+    ``git checkout <base_commit> <files>`` there).  Symlink ``/testbed`` to the
+    job workdir and fill the fields the reward needs (``log_parser`` defaults
+    to ``parse_log_pytest``).
+    """
+    m = dict(meta)
+    if not m.get("log_parser"):
+        m["log_parser"] = "parse_log_pytest"
+    if not m.get("instance_id") and m.get("repo"):
+        m["instance_id"] = str(m.get("repo")).replace("/", "__")
+    if workdir and workdir != "/testbed":
+        res = await sandbox.exec_shell(f"ln -sfn {workdir} /testbed && test -d /testbed")
+        if res.exit_code != 0:
+            raise RuntimeError(f"failed to link /testbed -> {workdir}: {res.stderr.strip()}")
+    return m
+
+
+async def _run_uni_agent_reward(
+    meta: dict[str, Any], sandbox: Any, workdir: str, eval_timeout: float, family: str
+) -> dict[str, Any]:
+    """Run uni-agent's own reward implementation for the given task family."""
+    fam = (family or "").strip().lower()
+    if fam in ("swe_rebench", "swe-rebench"):
+        from uni_agent.tasks.swe_rebench.reward import compute_reward
+
+        prepared = await _prepare_swe_rebench_sandbox(meta, sandbox, workdir)
+        return await compute_reward(prepared, sandbox, eval_timeout)
+    if fam in ("terminal_bench", "terminal-bench"):
+        from uni_agent.tasks.terminal_bench.reward import compute_reward
+
+        return await compute_reward(meta, sandbox)
+    if fam == "swe_bench":
+        from uni_agent.tasks.swe_bench.reward import compute_reward
+
+        return await compute_reward(meta, sandbox, eval_timeout)
+    if fam == "swe_bench_pro":
+        from uni_agent.tasks.swe_bench_pro.reward import compute_reward
+
+        return await compute_reward(meta, sandbox, eval_timeout)
+    raise ValueError(f"unsupported reward_dataset {family!r}")
+
+
+def _normalize_reward_result(family: str | None, result: dict[str, Any]) -> dict[str, Any]:
+    """Normalise a uni-agent reward dict to our {resolved, eval_completed, eval_execution_time}."""
+    out = dict(result or {})
+    if "resolved" not in out:
+        out["resolved"] = bool(out.get("reward") == 1.0)
+    if "eval_execution_time" not in out and "time" in out:
+        out["eval_execution_time"] = out["time"]
+    if "eval_completed" not in out:
+        out["eval_completed"] = bool(out.get("resolved") or out.get("eval_execution_time") is not None)
+    out["reward_dataset"] = family
+    return out
+
+
 @register_task("gw_swe_eval_task")
 class GWSweEvalTask(GWSweTask):
-    """Run agent + SWE test evaluation, reward = resolved (fail_to_pass & pass_to_pass)."""
+    """Run agent + SWE/Terminal-Bench evaluation, reward = resolved (fail_to_pass & pass_to_pass)."""
 
     name = "gw_swe_eval_task"
     config_model = GWSweTaskConfig
@@ -267,16 +378,36 @@ class GWSweEvalTask(GWSweTask):
         state: dict[str, Any] = {"proxy": None}
         if cfg.save_dsh_sessions and cfg.dsh_sessions_dir:
             state = _install_session_proxy(self, Path(cfg.dsh_sessions_dir))
+        meta = cfg.metadata if isinstance(cfg.metadata, dict) else {}
+        backend: str | None = None
+        family: str | None = None
+        eval_info: dict[str, Any] = {}
+        try:
+            backend, family = resolve_reward_backend(cfg)
+        except Exception as exc:
+            eval_info = {
+                "resolved": False,
+                "eval_completed": False,
+                "eval_error": f"{type(exc).__name__}: {exc}",
+                "eval_execution_time": None,
+            }
         async with self.build_sandbox() as sandbox:
             await sandbox.exec(["mkdir", "-p", cfg.workdir])
             agent = self.build_agent()
             agent_result = await agent.run(sandbox=sandbox, messages=self.config.prompt, workdir=cfg.workdir)
             finished = bool(agent_result.finished)
-            meta = cfg.metadata if isinstance(cfg.metadata, dict) else {}
-            eval_info: dict[str, Any] = {}
-            if meta.get("test_patch") and (meta.get("FAIL_TO_PASS") or meta.get("PASS_TO_PASS")):
+            if not eval_info and backend is not None and not (cfg.skip_eval_if_unfinished and not finished):
                 try:
-                    eval_info = await _run_eval(meta, sandbox, cfg.workdir, cfg.eval_timeout)
+                    if backend == "legacy":
+                        if meta.get("test_patch") and (meta.get("FAIL_TO_PASS") or meta.get("PASS_TO_PASS")):
+                            eval_info = await _run_eval(meta, sandbox, cfg.workdir, cfg.eval_timeout)
+                    else:
+                        eval_info = _normalize_reward_result(
+                            family,
+                            await _run_uni_agent_reward(
+                                meta, sandbox, cfg.workdir, cfg.eval_timeout, family or "swe_rebench"
+                            ),
+                        )
                 except Exception as exc:
                     eval_info = {
                         "resolved": False,
@@ -286,18 +417,25 @@ class GWSweEvalTask(GWSweTask):
                     }
         proxy = state.get("proxy")
         resolved = bool(eval_info.get("resolved"))
+        reward_val = eval_info.get("reward")
+        if backend != "legacy" and isinstance(reward_val, (int, float)):
+            reward_score = float(reward_val)
+        else:
+            reward_score = 1.0 if resolved else 0.0
         info: dict[str, Any] = {
             "workdir": cfg.workdir,
             "agent_info": _json_safe(agent_result.info),
             "finished": finished,
+            "reward_backend": backend,
+            "reward_dataset": family,
             "eval": _json_safe(eval_info),
             "resolved": resolved,
             "dsh_sessions": _json_safe(getattr(proxy, "files", []) if proxy else []),
             "dsh_sessions_copy_ms": getattr(proxy, "copy_ms", None) if proxy else None,
         }
         return TaskResult(
-            reward=1.0 if resolved else 0.0,
-            accuracy=1.0 if resolved else 0.0,
+            reward=reward_score,
+            accuracy=reward_score,
             finished=finished,
             extra_info=info,
         )
