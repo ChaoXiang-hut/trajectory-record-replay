@@ -313,8 +313,11 @@ _SERVER_LAUNCHED = re.compile(r"sandbox_id=([0-9a-f-]+)")
 _SERVER_DELETED = re.compile(r"sandbox_id=([0-9a-f-]+)")
 
 
+_ANSI_RE = re.compile(r"\[[0-9;]*m")
+
+
 def _server_ts(line: str) -> float | None:
-    m = _SERVER_TS.match(line)
+    m = _SERVER_TS.match(_ANSI_RE.sub("", line))
     if not m:
         return None
     try:
@@ -338,6 +341,7 @@ def _parse_server_lifecycle(path: Path) -> dict[str, dict[str, float | None]]:
         return out
     with fh:
         for line in fh:
+            line = _ANSI_RE.sub("", line)
             if "sandbox_id=" not in line:
                 continue
             if "creating sandbox" in line:

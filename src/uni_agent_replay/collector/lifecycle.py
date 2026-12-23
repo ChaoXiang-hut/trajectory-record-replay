@@ -18,7 +18,12 @@ from typing import Any
 
 _TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)Z")
 _SID = re.compile(r"sandbox_id=([0-9a-f-]+)")
+_ANSI = re.compile(r"\[[0-9;]*m")
 _DEFAULT_LOG = "/home/aenv/logs/server.log"
+
+
+def _strip_ansi(line: str) -> str:
+    return _ANSI.sub("", line)
 
 
 def _ts_epoch(text: str) -> float | None:
@@ -32,6 +37,7 @@ def _ts_epoch(text: str) -> float | None:
 
 def classify_server_log_line(line: str) -> dict[str, Any] | None:
     """Return a lifecycle event row for a server.log line, or None."""
+    line = _strip_ansi(line)
     if "sandbox_id=" not in line:
         return None
     m = _TS.match(line)
