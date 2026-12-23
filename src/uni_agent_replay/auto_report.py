@@ -96,7 +96,7 @@ STAGE_SPAN = {
     "model_s": "每次 gateway 调用 upstream_started_at → upstream_done_at（Σ，纯上游模型服务时间）",
     "framework_comm_s": "DSH step/start → assistant/message（Σ，DSH 口径 model）减去 gateway model",
     "tool_s": "DSH tool/call → tool/result（Σ，逐工具求和）",
-    "dsh_overhead_s": "DSH session 首事件 → 末事件（跨度）减去 DSH model 与 tool",
+    "dsh_overhead_s": "DSH session 首事件 → 末事件（跨度）减去 DSH model 与 tool；即 DSH 进程内的调度、prompt 组装/tokenize（发送前）、流式响应解析/落盘、session.jsonl 写入等开销",
     "eval_s": "沙箱内执行 eval 脚本 exec_shell 开始 → 返回（extra_info.eval.eval_execution_time）",
     "finalize_s": "余项：wall 减去以上 7 段（含销毁、回传、落盘、DSH session 拷贝）",
     "wall_s": "gateway run_task 开始 → 该 run gateway 结束（ended_at−started_at）",
@@ -1491,13 +1491,18 @@ def draw_charts(
         pcts = [100.0 * v / grand for v in vals]
         # colleague-aligned server-side create time: annotated *after* the
         # startup value label (not a separate bar; not part of the 8-stage shares)
-        cs = (data.get("overall") or {}).get("create_server_s") or {}
+        ov_ = data.get("overall") or {}
+        cs = ov_.get("create_server_s") or {}
+        dt_ = ov_.get("destroy_tail_s") or {}
         if stat_key == "totals_s":
             cs_val = cs.get("sum")
+            dt_val = dt_.get("sum")
         elif stat_key == "per_run_p50_s":
             cs_val = cs.get("p50")
+            dt_val = dt_.get("p50")
         else:
             cs_val = cs.get("p95")
+            dt_val = dt_.get("p95")
         fig = plt.figure(figsize=(13, 6.4))
         gs = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.0])
         ax = fig.add_subplot(gs[0, 0])
@@ -1544,6 +1549,8 @@ def draw_charts(
             txt = f"{v:,.2f} s ({p:.2f}%)"
             if _l == labels[0] and isinstance(cs_val, (int, float)) and cs_val > 0:
                 txt += f"   |   create_server {float(cs_val):.3f} s (server launch)"
+            if _l == labels[-1] and isinstance(dt_val, (int, float)) and dt_val > 0:
+                txt += f"   |   destroy_tail {float(dt_val):.3f} s (colleague)"
             ax2.text(max(v, 0.01) * 1.25, yi, txt, va="center", fontsize=8.5)
         fig.suptitle(
             f"{rid} {len(data['stage_rows'])} concurrent end-to-end {mode}: 8-stage wall-time composition ({what})",
