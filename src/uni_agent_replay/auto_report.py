@@ -879,7 +879,9 @@ def analyze(
             finalize = None
         else:
             finalize = wall - sum(float(p) for p in parts if p is not None)
-            if -1.5 < finalize < 0:
+            if finalize < 0:
+                # replay wall-clock pacing can make the anchored parts add up to
+                # slightly more than the run wall; never emit a negative stage
                 finalize = 0.0
         resolved = ev.get("resolved")
         if resolved is None:
