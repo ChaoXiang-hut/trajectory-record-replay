@@ -1489,8 +1489,8 @@ def draw_charts(
         vals = [float(so[stat_key].get(k, 0.0)) for k, _, _ in CHART_STAGE_LABELS]
         grand = grand_total if stat_key == "totals_s" else (sum(vals) or 1.0)
         pcts = [100.0 * v / grand for v in vals]
-        # colleague-aligned server-side create time, displayed as an extra bar
-        # row right after ``startup`` (data only; not part of the 8-stage shares)
+        # colleague-aligned server-side create time: annotated *after* the
+        # startup value label (not a separate bar; not part of the 8-stage shares)
         cs = (data.get("overall") or {}).get("create_server_s") or {}
         if stat_key == "totals_s":
             cs_val = cs.get("sum")
@@ -1498,13 +1498,6 @@ def draw_charts(
             cs_val = cs.get("p50")
         else:
             cs_val = cs.get("p95")
-        bar_labels = list(labels)
-        bar_vals = list(vals)
-        bar_colors = list(colors)
-        if isinstance(cs_val, (int, float)) and cs_val > 0:
-            bar_labels = [labels[0], "create_server (colleague)", *labels[1:]]
-            bar_vals = [vals[0], float(cs_val), *vals[1:]]
-            bar_colors = [colors[0], "#BBBBBB", *colors[1:]]
         fig = plt.figure(figsize=(13, 6.4))
         gs = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.0])
         ax = fig.add_subplot(gs[0, 0])
@@ -1538,24 +1531,20 @@ def draw_charts(
                     color="#333333",
                 )
         ax2 = fig.add_subplot(gs[0, 1])
-        yy = np.arange(len(bar_labels))[::-1]
-        ax2.barh(yy, bar_vals, color=bar_colors)
+        yy = np.arange(len(labels))[::-1]
+        ax2.barh(yy, vals, color=colors)
         ax2.set_xscale("log")
         ax2.set_yticks(yy)
-        ax2.set_yticklabels(bar_labels, fontsize=9.5)
+        ax2.set_yticklabels(labels, fontsize=9.5)
         ax2.set_xlabel("seconds (log)")
-        ax2.set_xlim(min(0.5, max(0.01, min(bar_vals) * 0.5)), max(bar_vals) * 5 or 1.0)
+        ax2.set_xlim(min(0.5, max(0.01, min(vals) * 0.5)), max(vals) * 5 or 1.0)
         ax2.set_title(f"stage {what} and share", fontsize=12.5, pad=12)
         ax2.grid(axis="x", alpha=0.3)
-        for yi, lbl in zip(yy, bar_labels, strict=True):
-            if lbl == "create_server (colleague)":
-                v = float(cs_val)
-                ax2.text(max(v, 0.01) * 1.25, yi, f"{v:,.3f} s (server launch, data only)", va="center", fontsize=8.5)
-                continue
-            idx = labels.index(lbl)
-            v = vals[idx]
-            p = pcts[idx]
-            ax2.text(max(v, 0.01) * 1.25, yi, f"{v:,.2f} s ({p:.2f}%)", va="center", fontsize=8.5)
+        for yi, (_l, v, p) in zip(yy, zip(labels, vals, pcts, strict=True), strict=True):
+            txt = f"{v:,.2f} s ({p:.2f}%)"
+            if _l == labels[0] and isinstance(cs_val, (int, float)) and cs_val > 0:
+                txt += f"   |   create_server {float(cs_val):.3f} s (server launch)"
+            ax2.text(max(v, 0.01) * 1.25, yi, txt, va="center", fontsize=8.5)
         fig.suptitle(
             f"{rid} {len(data['stage_rows'])} concurrent end-to-end {mode}: 8-stage wall-time composition ({what})",
             fontsize=14,
