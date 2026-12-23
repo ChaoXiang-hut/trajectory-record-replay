@@ -823,11 +823,24 @@ def analyze(
         t_create = tl.get("create_ok")
         startup = (t_create - started) if t_create is not None else None
         if dsh and t_create is not None and exchanges:
+            # Anchor DSH (guest) time onto the host clock with the first gateway
+            # model call. In replay, ``exchanges.jsonl`` carries the *recording's*
+            # timestamps; the replay's own request times live in ``outcome.timeline``
+            # so use those when available (otherwise boot collapses to 0).
             first_ex_start = None
-            for e in exchanges:
-                if isinstance(e.get("started_at"), (int, float)):
-                    first_ex_start = e["started_at"]
-                    break
+            tl_events = getattr(outcome, "timeline", None) or []
+            tl_starts = [
+                ev["started_at"]
+                for ev in tl_events
+                if isinstance(ev, dict) and isinstance(ev.get("started_at"), (int, float))
+            ]
+            if tl_starts:
+                first_ex_start = min(tl_starts)
+            if first_ex_start is None:
+                for e in exchanges:
+                    if isinstance(e.get("started_at"), (int, float)):
+                        first_ex_start = e["started_at"]
+                        break
             anchor = dsh["first_step"] if dsh["first_step"] is not None else dsh["t0"]
             offset = (first_ex_start - anchor) if first_ex_start is not None else 0.0
             t_dsh_start = dsh["t0"] + offset
