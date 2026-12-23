@@ -313,7 +313,8 @@ class ReplayLLMClient:
         run_map: Mapping[str, str],
         tokenizer: Any = None,
         pacing: bool = False,
-        pacing_max_s: float = 120.0,
+        pacing_max_s: float = 0.0,
+        replay_errors: bool = False,
     ) -> None:
         self._recording = recording
         self._run_map = dict(run_map)
@@ -322,7 +323,13 @@ class ReplayLLMClient:
         self._states: dict[str, ReplayRunState] = {}
         self._totals: dict[str, int] = {}
         for replay_id, recorded_id in self._run_map.items():
-            state = ReplayRunState(replay_id, [e.record for e in recording.exchanges(recorded_id)])
+            # High-fidelity replay keeps superseded retry attempts too: the
+            # agent must see the same failures (and retry them) as on record.
+            state = ReplayRunState(
+                replay_id,
+                [e.record for e in recording.exchanges(recorded_id)],
+                skip_retry=not replay_errors,
+            )
             self._states[replay_id] = state
             self._totals[replay_id] = state.total
         self._miss_counts: dict[str, int] = {}
@@ -330,6 +337,25 @@ class ReplayLLMClient:
         self._timeline: dict[str, list[dict[str, Any]]] = {}
         self._pacing = pacing
         self._pacing_max_s = pacing_max_s
+        self._replay_errors = replay_errors
+        # Wall-clock pacing (optional): align the replay with the recorded
+        # wall timeline instead of sleeping the recorded service time per call.
+        self._pace_wall = False
+        self._pace_offset_s = 0.0
+        self._record_start: dict[str, float | None] = {}
+        for replay_id, recorded_id in self._run_map.items():
+            oc = recording.outcome(recorded_id)
+            self._record_start[replay_id] = getattr(oc, "started_at", None) if oc else None
+
+    def enable_wall_pacing(self, *, offset_s: float = 0.0) -> None:
+        """Serve each response at ``recorded.started_at + offset_s`` (wall-clock pacing).
+
+        Unlike per-call service-time pacing this also reproduces retry gaps / DSH
+        back-off timing from the recording, so the replay timeline matches the
+        recording one-to-one.
+        """
+        self._pace_wall = True
+        self._pace_offset_s = float(offset_s)
 
     def stats(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
@@ -385,12 +411,50 @@ class ReplayLLMClient:
             raise RuntimeError(f"replay miss: {exc}") from exc
 
         pause_ms = 0.0
-        if self._pacing and record.upstream_done_at is not None and record.started_at is not None:
-            delay = min(record.upstream_done_at - record.started_at, self._pacing_max_s)
+        if self._pace_wall:
+            # Wall-clock pacing: serve at recorded request start (+offset).
+            rec_start = self._record_start.get(replay_id)
+            if rec_start is not None and isinstance(record.started_at, (int, float)):
+                delay = (rec_start + record.started_at) - arrived + self._pace_offset_s
+                if delay > 0:
+                    t0 = time.monotonic()
+                    await asyncio.sleep(delay)
+                    pause_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        elif self._pacing and record.upstream_done_at is not None and record.started_at is not None:
+            # High-fidelity default: pacing_max_s <= 0 means "no cap" (use the
+            # recorded upstream service time verbatim).
+            delay = max(0.0, record.upstream_done_at - record.started_at)
+            if self._pacing_max_s and self._pacing_max_s > 0:
+                delay = min(delay, self._pacing_max_s)
             if delay > 0:
                 t0 = time.monotonic()
                 await asyncio.sleep(delay)
                 pause_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+        if not record.complete:
+            # Faithful failure replay: reproduce the recorded upstream error
+            # (e.g. TimeoutError / ServerDisconnectedError) at the recorded
+            # moment so the agent goes through the same retry path.
+            recorded_model_ms = None
+            if record.upstream_done_at is not None and record.started_at is not None:
+                recorded_model_ms = round((record.upstream_done_at - record.started_at) * 1000.0, 2)
+            served_at = time.time()
+            self._timeline.setdefault(replay_id, []).append(
+                {
+                    "index": record.index,
+                    "started_at": arrived,
+                    "served_at": served_at,
+                    "served_ms": round((served_at - arrived) * 1000.0 - pause_ms, 2),
+                    "recorded_model_ms": recorded_model_ms,
+                    "pacing_pause_ms": pause_ms,
+                    "status": record.response_status,
+                    "response_bytes": 0,
+                    "error": record.error,
+                }
+            )
+            if self._replay_errors:
+                raise _replay_error(record.error)
+            raise RuntimeError(f"replay: exchange {record.index} is incomplete ({record.error})")
 
         blob = self._recording.read_response(recorded_id, record.index)
         if len(blob) != record.response_bytes or (
@@ -415,6 +479,23 @@ class ReplayLLMClient:
             }
         )
         return TokenOutputView.from_dict(data)
+
+
+_ERROR_TYPES: dict[str, type[BaseException]] = {
+    "TimeoutError": TimeoutError,
+    "ConnectionError": ConnectionError,
+    "OSError": OSError,
+}
+
+
+def _replay_error(recorded_error: str | None) -> BaseException:
+    """Rebuild the exception recorded at the boundary (``upstream <Type>: <msg>``)."""
+    text = (recorded_error or "").strip()
+    if text.startswith("upstream "):
+        text = text[len("upstream ") :]
+    name, _, message = text.partition(": ")
+    cls = _ERROR_TYPES.get(name, RuntimeError)
+    return cls(message or name or "incomplete exchange")
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +656,41 @@ def _agent_name(task_config: Mapping[str, Any]) -> str | None:
     return None
 
 
+SANDBOX_TAG_KEY = "uni_replay_tag"
+SANDBOX_RUN_KEY = "uni_replay_run"
+
+
+def with_sandbox_metadata(task_config: Mapping[str, Any], *, tag: str | None, run_id: str) -> dict[str, Any]:
+    """Return a task config copy whose AgentEnv sandbox carries owner metadata.
+
+    The AgentEnv control plane echoes ``metadata`` in its inventory
+    (``GET /sandboxes``), so the collector can restrict sandbox counts / guest
+    metrics to the sandboxes launched by this recording or replay, even when
+    other teams share the same host.
+    """
+    cfg = json.loads(json.dumps(task_config, default=str))
+    if not tag:
+        return cfg
+    sandbox = cfg.get("sandbox")
+    if not isinstance(sandbox, dict):
+        return cfg
+    kwargs = sandbox.get("sandbox_kwargs")
+    if not isinstance(kwargs, dict):
+        kwargs = {}
+        sandbox["sandbox_kwargs"] = kwargs
+    metadata = kwargs.get("metadata")
+    metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    metadata[SANDBOX_TAG_KEY] = tag
+    metadata[SANDBOX_RUN_KEY] = run_id
+    kwargs["metadata"] = metadata
+    return cfg
+
+
+def session_replay_id(recorded_id: str, replica: int, replicas: int) -> str:
+    """Replay session id for one replica of a recorded run (1:1 keeps the id)."""
+    return recorded_id if replicas == 1 else f"{recorded_id}-r{replica}"
+
+
 async def _run_gateway_spec(
     actor: Any,
     spec: GatewayRunSpec,
@@ -691,6 +807,7 @@ async def record_runs_gateway(
     upstream_timeout: float = 900.0,
     session_sampling_params: Mapping[str, Any] | None = None,
     run_notes: Mapping[str, Any] | None = None,
+    sandbox_tag: str | None = None,
 ) -> list[RunOutcome]:
     """Run specs through the real GatewayActor, recording at gateway<->llmserver."""
     _gateway_bind(bind_address)
@@ -724,9 +841,15 @@ async def record_runs_gateway(
                     notes=notes,
                 )
             )
+            run_spec = GatewayRunSpec(
+                run_id=spec.run_id,
+                task_config=with_sandbox_metadata(spec.task_config, tag=sandbox_tag, run_id=spec.run_id),
+                model_name=spec.model_name,
+                timeout_s=spec.timeout_s,
+            )
             return await _run_gateway_spec(
                 actor,
-                spec,
+                run_spec,
                 session_sampling_params=dict(session_sampling_params or {"temperature": 0.0, "max_tokens": 8192}),
                 log_root=log_root,
                 default_model_name=model_name,
@@ -749,7 +872,7 @@ def build_gateway_replay_run_map(selected: Sequence[str], replicas: int) -> dict
     run_map: dict[str, str] = {}
     for recorded_id in selected:
         for k in range(1, replicas + 1):
-            replay_id = recorded_id if replicas == 1 else f"{recorded_id}-r{k}"
+            replay_id = session_replay_id(recorded_id, k, replicas)
             if replay_id in run_map:
                 raise ValueError(f"duplicate replay run id {replay_id!r}")
             run_map[replay_id] = recorded_id
@@ -771,8 +894,11 @@ async def replay_runs_gateway(
     concurrency: int = 1,
     timeout_s: float | None = None,
     pacing: bool = False,
-    pacing_max_s: float = 120.0,
+    pacing_max_s: float = 0.0,
+    replay_errors: bool = False,
+    pace_wall: bool = False,
     session_sampling_params: Mapping[str, Any] | None = None,
+    sandbox_tag: str | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
     """Replay recorded runs through the real GatewayActor with no model at all."""
     selected = list(run_ids) if run_ids is not None else recording.run_ids()
@@ -786,7 +912,7 @@ async def replay_runs_gateway(
         specs.append(
             GatewayRunSpec(
                 run_id=replay_id,
-                task_config=meta.task_config,
+                task_config=with_sandbox_metadata(meta.task_config, tag=sandbox_tag, run_id=replay_id),
                 model_name=meta.model_name,
                 timeout_s=timeout_s,
             )
@@ -805,7 +931,16 @@ async def replay_runs_gateway(
         allowed_sampling_keys=allowed_sampling_keys,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
     )
-    backend = ReplayLLMClient(recording, run_map=run_map, tokenizer=tokenizer, pacing=pacing, pacing_max_s=pacing_max_s)
+    backend = ReplayLLMClient(
+        recording,
+        run_map=run_map,
+        tokenizer=tokenizer,
+        pacing=pacing,
+        pacing_max_s=pacing_max_s,
+        replay_errors=replay_errors,
+    )
+    if pace_wall:
+        backend.enable_wall_pacing()
     actor = create_gateway_actor(config, backend)
     await actor.start()
     semaphore = asyncio.Semaphore(max(1, concurrency))

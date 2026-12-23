@@ -305,6 +305,31 @@ def default_api_url(env: Mapping[str, str] | None = None) -> str:
     return DEFAULT_AENV_API_URL
 
 
+def _sandbox_list(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        items = data.get("sandboxes")
+        if isinstance(items, list):
+            return [x for x in items if isinstance(x, dict)]
+        if isinstance(items, dict):
+            return [v for v in items.values() if isinstance(v, dict)]
+    return []
+
+
+SANDBOX_TAG_KEY = "uni_replay_tag"
+
+
+def sandbox_owner_tag(sandbox: dict[str, Any]) -> str | None:
+    """Owner tag carried in ``metadata.uni_replay_tag`` (None for foreign sandboxes)."""
+    metadata = sandbox.get("metadata")
+    if isinstance(metadata, dict):
+        value = metadata.get(SANDBOX_TAG_KEY)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 class AenvApi:
     """Minimal stdlib client for AgentEnv inventory and guest metrics."""
 
@@ -336,16 +361,38 @@ class AenvApi:
             return json.loads(resp.read())
 
     def sandboxes(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Running/recent sandbox inventory (``/v2/sandboxes``)."""
+        """Running/recent sandbox inventory (``/sandboxes``, all pages).
+
+        AgentEnv ignores ``limit`` on the v1 route and caps pages at 100 on
+        ``/v2/sandboxes``, so try the uncapped route first and fall back to
+        paging the capped one.
+        """
         try:
-            data = self._get(f"/v2/sandboxes?limit={int(limit)}")
+            data = self._get("/sandboxes")
+            items = _sandbox_list(data)
+            if items:
+                return items
         except Exception:
-            return []
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            return list(data.get("sandboxes") or [])
-        return []
+            pass
+        out: list[dict[str, Any]] = []
+        page_size = max(1, min(int(limit), 100))
+        for page in range(1, 51):
+            try:
+                data = self._get(f"/v2/sandboxes?limit={page_size}&page={page}")
+            except Exception:
+                break
+            items = _sandbox_list(data)
+            if not items:
+                break
+            out.extend(items)
+            if len(items) < page_size:
+                break
+            if page == 1 and len(items) >= page_size:
+                # Two pages can repeat the same page; stop when a page adds nothing.
+                seen = {x.get("sandboxID") or x.get("sandbox_id") for x in out}
+                if len(seen) < len(items):
+                    break
+        return out
 
     def guest_metrics(self, sandbox_ids: list[str]) -> dict[str, Any]:
         """Per-sandbox guest CPU/memory/disk metrics (``/sandboxes/metrics``)."""
@@ -388,6 +435,7 @@ def summarize_sandboxes(
             {
                 "sandbox_id": sid,
                 "alias": s.get("alias") or s.get("templateID") or s.get("template_id"),
+                "owner_tag": sandbox_owner_tag(s),
                 "state": s.get("state"),
                 "cpu_count": s.get("cpuCount") or s.get("cpu_count"),
                 "memory_mb": s.get("memoryMB") or s.get("memory_mb"),
@@ -456,6 +504,7 @@ class ResourceProbe:
         include_slots: bool = True,
         include_fc: bool = True,
         clk_tck: float | None = None,
+        owner_tag: str | None = None,
     ) -> None:
         self.cgroup_base = cgroup_base
         self.api = api
@@ -463,6 +512,11 @@ class ResourceProbe:
         self.sysfs_root = sysfs_root
         self.include_slots = include_slots
         self.include_fc = include_fc
+        #: When set, sandbox inventory / guest metrics / oversubscription are
+        #: restricted to sandboxes whose ``metadata.uni_replay_tag`` matches.
+        #: Host-wide cgroup / firecracker counters stay host-wide (they cannot
+        #: be split per sandbox on AgentEnv).
+        self.owner_tag = owner_tag
         self.clk_tck = clk_tck if clk_tck is not None else float(os.sysconf("SC_CLK_TCK"))
         self._prev_cgroup: dict[str, Any] | None = None
         self._prev_fc_jiffies: dict[int, int] = {}
@@ -517,19 +571,20 @@ class ResourceProbe:
         if self.api is not None and self.api.api_key:
             sandboxes = self.api.sandboxes()
             self._last_api_ok = bool(sandboxes) or self._last_api_ok
-            sids = [
-                s.get("sandboxID") or s.get("sandbox_id")
-                for s in sandboxes
-                if str(s.get("state", "")).lower().endswith("running")
-            ]
+            all_running = [s for s in sandboxes if str(s.get("state", "")).lower().endswith("running")]
+            if self.owner_tag:
+                mine = [s for s in all_running if sandbox_owner_tag(s) == self.owner_tag]
+            else:
+                mine = all_running
+            sids = [s.get("sandboxID") or s.get("sandbox_id") for s in mine]
             sids = [i for i in sids if i]
             guest = self.api.guest_metrics(sids) if sids else {}
             cg = out.get("cgroup") or {}
             cpu_cap = (cg.get("cpu_max") or {}).get("cores")
             mem_cap = cg.get("memory_max_bytes")
-            summary, rows = summarize_sandboxes(
-                sandboxes, guest, cpu_capacity_cores=cpu_cap, mem_capacity_bytes=mem_cap
-            )
+            out["sandbox_count_all"] = len(all_running)
+            out["sandbox_owner_tag"] = self.owner_tag
+            summary, rows = summarize_sandboxes(mine, guest, cpu_capacity_cores=cpu_cap, mem_capacity_bytes=mem_cap)
             out["sandbox_count"] = summary["sandbox_count"]
             out["allocated_vcpu"] = summary["allocated_vcpu"]
             out["allocated_mem_mb"] = summary["allocated_mem_mb"]

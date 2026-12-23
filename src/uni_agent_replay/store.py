@@ -356,7 +356,15 @@ class Recording:
         raise KeyError(f"run {run_id!r}: no exchange with index {index}")
 
     @classmethod
-    def load(cls, root: Path, recording_id: str, *, verify: bool = True, allow_incomplete: bool = False) -> Recording:
+    def load(
+        cls,
+        root: Path,
+        recording_id: str,
+        *,
+        verify: bool = True,
+        allow_incomplete: bool = False,
+        include_incomplete: bool = False,
+    ) -> Recording:
         """Load a recording.
 
         ``allow_incomplete=True`` tolerates runs whose manifest entry is not
@@ -365,7 +373,15 @@ class Recording:
         completed are dropped from the replay state (they have no response to
         serve); the retry attempts remain. A recording whose manifest is
         complete behaves exactly as before.
+
+        ``include_incomplete=True`` (implies ``allow_incomplete``) keeps the
+        incomplete exchanges instead of dropping them. The replay client then
+        reproduces the recorded upstream failure (after the recorded latency)
+        so the agent observes the same error and retry path as during the
+        recording. Used for high-fidelity replay (``--replay-errors``).
         """
+        if include_incomplete:
+            allow_incomplete = True
         validate_run_id(recording_id)  # also guards Path(root) / recording_id against traversal
         base = Path(root) / recording_id
         manifest = Manifest.from_dict(_read_json(base / _MANIFEST_FILE))
@@ -391,19 +407,25 @@ class Recording:
                     except (ValueError, TypeError) as exc:
                         raise ValueError(f"{exchanges_path}:{line_no}: corrupt exchange record: {exc}") from exc
             records.sort(key=lambda r: r.index)
-            if allow_incomplete:
+            if allow_incomplete and not include_incomplete:
                 # Drop attempts that never completed (no response blob); keep
                 # the original index so blob file names (req/resp-NNNNNN.bin)
                 # still resolve.
                 records = [r for r in records if r.complete]
                 if not records:
                     continue
-            else:
+            elif not allow_incomplete:
                 if [r.index for r in records] != list(range(len(records))):
                     raise ValueError(f"run {run_id}: exchange indices are not contiguous")
             loaded = [LoadedExchange(record=r, run_dir=run_dir) for r in records]
             for exchange in loaded:
-                _verify_blobs(run_id, exchange, verify=verify)
+                if exchange.record.complete:
+                    _verify_blobs(run_id, exchange, verify=verify)
+                else:
+                    # Incomplete exchanges have no response blob; the request
+                    # blob still must exist for integrity.
+                    if not exchange.request_blob.exists():
+                        raise ValueError(f"run {run_id}: exchange {exchange.record.index}: missing request blob")
             exchanges[run_id] = loaded
             metas[run_id] = RunMeta.from_dict(_read_json(run_dir / _RUN_FILE))
             outcome_path = run_dir / _OUTCOME_FILE

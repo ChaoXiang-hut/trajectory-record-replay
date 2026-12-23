@@ -40,6 +40,33 @@ def _add_gateway_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cgroup-base", default="/sys/fs/cgroup/aenv")
     p.add_argument("--aenv-api-url", default=None)
     p.add_argument("--aenv-api-key", default=None)
+    p.add_argument(
+        "--sandbox-tag",
+        default=None,
+        help="owner tag written to AgentEnv sandbox metadata (metadata.uni_replay_tag) and used to "
+        "filter collector inventory/guest metrics to this job's sandboxes (default: recording id, "
+        "or <recording-id>-replay for gw-replay)",
+    )
+    p.add_argument(
+        "--report-dir",
+        type=Path,
+        default=None,
+        help="after the run (and collector has stopped) auto-generate data/figures/README here "
+        "(default: <recordings-dir>/<recording-id>/analysis for record, "
+        "<log-root>/analysis-<recording-id> for replay)",
+    )
+    p.add_argument(
+        "--no-report",
+        action="store_true",
+        help="skip the automatic analysis report (data/figures/README) after the run",
+    )
+    p.add_argument(
+        "--host-metrics-dir",
+        type=Path,
+        default=None,
+        help="113 collector metrics directory for this tag (system/resources/per_sandbox/cgroup_slots "
+        "JSONL); when present its host-side samples are merged into the report",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -245,14 +272,34 @@ def build_parser() -> argparse.ArgumentParser:
     gw_replay.add_argument("--reasoning-effort", default=None)
     gw_replay.add_argument("--enable-thinking", action="store_true")
     gw_replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
-    gw_replay.add_argument("--pacing", action="store_true")
     gw_replay.add_argument(
-        "--pacing-max-s", type=float, default=120.0, help="cap on a single paced model delay (default 120 s)"
+        "--pacing",
+        action="store_true",
+        help="serve each recorded response after its recorded upstream service time (high fidelity)",
+    )
+    gw_replay.add_argument(
+        "--pacing-max-s",
+        type=float,
+        default=0.0,
+        help="cap on a single paced model delay; <= 0 (default) means no cap so the recorded upstream "
+        "service time is reproduced verbatim",
     )
     gw_replay.add_argument(
         "--allow-incomplete",
         action="store_true",
         help="replay recordings whose manifest is not complete (drops exchanges that never completed)",
+    )
+    gw_replay.add_argument(
+        "--replay-errors",
+        action="store_true",
+        help="high-fidelity replay: also replay incomplete/retry exchanges by raising the recorded "
+        "upstream error after its recorded latency (implies keeping incomplete exchanges)",
+    )
+    gw_replay.add_argument(
+        "--pace-wall",
+        action="store_true",
+        help="high-fidelity wall-clock pacing: serve each recorded response at its recorded request time "
+        "(reproduces retry gaps / DSH back-off too); mutually exclusive with --pacing",
     )
     gw_replay.add_argument("--no-verify", action="store_true")
     gw_replay.add_argument("--timeout", type=float, default=None)
@@ -364,8 +411,61 @@ def _make_sampler(args: argparse.Namespace, metrics_dir: Path) -> SystemSampler:
     probe = None
     if getattr(args, "resource_probe", False):
         api = AenvApi(base_url=getattr(args, "aenv_api_url", None), api_key=getattr(args, "aenv_api_key", None))
-        probe = ResourceProbe(cgroup_base=getattr(args, "cgroup_base", None), api=api)
+        probe = ResourceProbe(
+            cgroup_base=getattr(args, "cgroup_base", None),
+            api=api,
+            owner_tag=getattr(args, "sandbox_tag", None),
+        )
     return SystemSampler(metrics_dir / "system.jsonl", args.metrics_interval, probe=probe)
+
+
+def _auto_report(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+    recording_id: str,
+    recordings_dir: Path,
+    log_root: Path,
+    metrics_dir: Path,
+    report_dir: Path,
+    outcomes: list[Any],
+    sandbox_tag: str | None = None,
+    replay_report: dict[str, Any] | None = None,
+) -> None:
+    """Generate data/figures/README at the end of a gw-record/gw-replay run."""
+    try:
+        from .auto_report import generate_report
+    except Exception as exc:  # pragma: no cover - report is best effort
+        print(f"WARNING: auto report skipped: {exc}", file=sys.stderr)
+        return
+    recording_for_replay = None
+    host_metrics_dir = getattr(args, "host_metrics_dir", None)
+    if mode == "replay":
+        rec_analysis = recordings_dir / recording_id / "analysis"
+        if rec_analysis.is_dir():
+            recording_for_replay = rec_analysis
+        if host_metrics_dir is None:
+            host_metrics_dir = recordings_dir / recording_id / "analysis" / "data"
+    try:
+        readme = generate_report(
+            mode=mode,
+            recording_id=recording_id,
+            recordings_dir=recordings_dir,
+            log_root=log_root,
+            metrics_dir=metrics_dir,
+            report_dir=report_dir,
+            outcomes=outcomes,
+            sandbox_tag=sandbox_tag,
+            replay_report=replay_report,
+            recording_for_replay=recording_for_replay,
+            host_metrics_dir=host_metrics_dir,
+        )
+        print(f"report: {readme}")
+    except Exception as exc:  # report must never fail the run
+        import traceback
+
+        traceback.print_exc()
+        print(f"WARNING: auto report failed: {exc}", file=sys.stderr)
 
 
 def _merge_trajectory_detail(
@@ -829,6 +929,7 @@ async def _cmd_gw_record(args: argparse.Namespace) -> int:
         for spec in job["specs"]
     ]
     recording_id = args.recording_id or datetime.now().strftime("gw-rec-%Y%m%d-%H%M%S")
+    sandbox_tag = getattr(args, "sandbox_tag", None) or recording_id
     manifest = Manifest.new(recording_id, uni_agent_commit=runner_commit(), plugin_version=__version__)
     writer = RecordingWriter(args.recordings_dir, recording_id, manifest)
     metrics_dir = args.metrics_dir or (args.recordings_dir / recording_id / "metrics")
@@ -851,6 +952,7 @@ async def _cmd_gw_record(args: argparse.Namespace) -> int:
             upstream_timeout=args.upstream_timeout,
             session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
             run_notes={"imports": job["imports"], "mode": "gateway"},
+            sandbox_tag=sandbox_tag,
         )
     manifest_path = writer.finalize({outcome.run_id: outcome for outcome in outcomes})
     print(f"recording: {manifest_path}")
@@ -881,6 +983,19 @@ async def _cmd_gw_record(args: argparse.Namespace) -> int:
             summary["trajectory"]["dsh_sessions"] = {k: v for k, v in dsh.items() if k != "sessions"}
         write_summary(metrics_dir / "summary.json", summary)
         print(f"metrics: {metrics_dir} ({len(sampler.samples)} samples)")
+    if not getattr(args, "no_report", False):
+        report_dir = getattr(args, "report_dir", None) or (args.recordings_dir / recording_id / "analysis")
+        _auto_report(
+            args,
+            mode="record",
+            recording_id=recording_id,
+            recordings_dir=args.recordings_dir,
+            log_root=args.log_root,
+            metrics_dir=metrics_dir,
+            report_dir=report_dir,
+            outcomes=outcomes,
+            sandbox_tag=sandbox_tag,
+        )
     return 0 if all(o.error is None for o in outcomes) else 1
 
 
@@ -894,10 +1009,12 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
         args.recordings_dir,
         args.recording_id,
         verify=not args.no_verify,
-        allow_incomplete=args.allow_incomplete,
+        allow_incomplete=args.allow_incomplete or args.replay_errors,
+        include_incomplete=args.replay_errors,
     )
     for run_id in recording.run_ids():
         _import_modules(recording.run_meta(run_id).notes.get("imports") or [])
+    sandbox_tag = getattr(args, "sandbox_tag", None) or f"{args.recording_id}-replay"
     metrics_dir = args.metrics_dir or (args.log_root / f"metrics-{args.recording_id}")
     sampler: SystemSampler | None = None
     async with contextlib.AsyncExitStack() as stack:
@@ -917,7 +1034,10 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
             timeout_s=args.timeout,
             pacing=args.pacing,
             pacing_max_s=args.pacing_max_s,
+            replay_errors=args.replay_errors,
+            pace_wall=args.pace_wall,
             session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
+            sandbox_tag=sandbox_tag,
         )
     report: dict[str, Any] = {"recording_id": recording.recording_id, "run_map": run_map, "runs": [], "passed": True}
     for outcome in outcomes:
@@ -938,6 +1058,7 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
                 "error": outcome.error,
                 "wall_s": outcome.wall_s,
                 "extra_info": outcome.extra_info,
+                "timeline": outcome.timeline,
                 "diffs": diffs,
             }
         )
@@ -961,6 +1082,20 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
         print(f"replay report: {args.out}")
+    if not getattr(args, "no_report", False):
+        report_dir = getattr(args, "report_dir", None) or (args.log_root / f"analysis-{args.recording_id}")
+        _auto_report(
+            args,
+            mode="replay",
+            recording_id=args.recording_id,
+            recordings_dir=args.recordings_dir,
+            log_root=args.log_root,
+            metrics_dir=metrics_dir,
+            report_dir=report_dir,
+            outcomes=outcomes,
+            sandbox_tag=sandbox_tag,
+            replay_report=report,
+        )
     for run in report["runs"]:
         status = "ok" if not run["diffs"] else "MISMATCH"
         print(
