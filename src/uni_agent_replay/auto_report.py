@@ -89,6 +89,19 @@ CHART_FILES = [
 ]
 # English labels for chart rendering (container hosts often lack CJK fonts;
 # README keeps the Chinese descriptions).
+#: start -> end boundary of each 8-stage metric (used by the README table).
+STAGE_SPAN = {
+    "startup_s": "run_task start（task.log 首行，客户端发起）→ 客户端收到 create sandbox ok",
+    "boot_s": "create sandbox ok → DSH 首个 step/start（用首个 gateway 请求把 DSH 时钟锚定到 host 时间）",
+    "model_s": "每次 gateway 调用 upstream_started_at → upstream_done_at（Σ，纯上游模型服务时间）",
+    "framework_comm_s": "DSH step/start → assistant/message（Σ，DSH 口径 model）减去 gateway model",
+    "tool_s": "DSH tool/call → tool/result（Σ，逐工具求和）",
+    "dsh_overhead_s": "DSH session 首事件 → 末事件（跨度）减去 DSH model 与 tool",
+    "eval_s": "沙箱内执行 eval 脚本 exec_shell 开始 → 返回（extra_info.eval.eval_execution_time）",
+    "finalize_s": "余项：wall 减去以上 7 段（含销毁、回传、落盘、DSH session 拷贝）",
+    "wall_s": "gateway run_task 开始 → 该 run gateway 结束（ended_at−started_at）",
+}
+
 CHART_STAGE_LABELS = [
     ("startup_s", "startup", "#4C78A8"),
     ("boot_s", "boot", "#72B7B2"),
@@ -1294,7 +1307,9 @@ def draw_charts(
     plt.rcParams["axes.spines.top"] = False
     plt.rcParams["axes.spines.right"] = False
     mode = data["mode"]
-    title_mode = "录制" if mode == "record" else "回放"
+    # English chart text on purpose: container hosts ship DejaVu Sans only and
+    # CJK glyphs render as empty boxes (tofu). README keeps the Chinese wording.
+    title_mode = "record" if mode == "record" else "replay"
     rid = data["recording_id"]
     written: list[str] = []
 
@@ -1474,6 +1489,22 @@ def draw_charts(
         vals = [float(so[stat_key].get(k, 0.0)) for k, _, _ in CHART_STAGE_LABELS]
         grand = grand_total if stat_key == "totals_s" else (sum(vals) or 1.0)
         pcts = [100.0 * v / grand for v in vals]
+        # colleague-aligned server-side create time, displayed as an extra bar
+        # row right after ``startup`` (data only; not part of the 8-stage shares)
+        cs = (data.get("overall") or {}).get("create_server_s") or {}
+        if stat_key == "totals_s":
+            cs_val = cs.get("sum")
+        elif stat_key == "per_run_p50_s":
+            cs_val = cs.get("p50")
+        else:
+            cs_val = cs.get("p95")
+        bar_labels = list(labels)
+        bar_vals = list(vals)
+        bar_colors = list(colors)
+        if isinstance(cs_val, (int, float)) and cs_val > 0:
+            bar_labels = [labels[0], "create_server (colleague)", *labels[1:]]
+            bar_vals = [vals[0], float(cs_val), *vals[1:]]
+            bar_colors = [colors[0], "#BBBBBB", *colors[1:]]
         fig = plt.figure(figsize=(13, 6.4))
         gs = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.0])
         ax = fig.add_subplot(gs[0, 0])
@@ -1507,16 +1538,23 @@ def draw_charts(
                     color="#333333",
                 )
         ax2 = fig.add_subplot(gs[0, 1])
-        yy = np.arange(len(CHART_STAGE_LABELS))[::-1]
-        ax2.barh(yy, vals, color=colors)
+        yy = np.arange(len(bar_labels))[::-1]
+        ax2.barh(yy, bar_vals, color=bar_colors)
         ax2.set_xscale("log")
         ax2.set_yticks(yy)
-        ax2.set_yticklabels(labels, fontsize=9.5)
+        ax2.set_yticklabels(bar_labels, fontsize=9.5)
         ax2.set_xlabel("seconds (log)")
-        ax2.set_xlim(min(0.5, max(0.01, min(vals) * 0.5)), max(vals) * 5 or 1.0)
+        ax2.set_xlim(min(0.5, max(0.01, min(bar_vals) * 0.5)), max(bar_vals) * 5 or 1.0)
         ax2.set_title(f"stage {what} and share", fontsize=12.5, pad=12)
         ax2.grid(axis="x", alpha=0.3)
-        for yi, (_l, v, p) in zip(yy, zip(labels, vals, pcts, strict=True), strict=True):
+        for yi, lbl in zip(yy, bar_labels, strict=True):
+            if lbl == "create_server (colleague)":
+                v = float(cs_val)
+                ax2.text(max(v, 0.01) * 1.25, yi, f"{v:,.3f} s (server launch, data only)", va="center", fontsize=8.5)
+                continue
+            idx = labels.index(lbl)
+            v = vals[idx]
+            p = pcts[idx]
             ax2.text(max(v, 0.01) * 1.25, yi, f"{v:,.2f} s ({p:.2f}%)", va="center", fontsize=8.5)
         fig.suptitle(
             f"{rid} {len(data['stage_rows'])} concurrent end-to-end {mode}: 8-stage wall-time composition ({what})",
@@ -1545,7 +1583,7 @@ def draw_charts(
     # 18 style1 grouped stacked + overlay
     d = st.copy()
     groups: list[tuple[str, Any]] = [
-        (f"全部\n({len(d)} run)", d),
+        ("all", d),
         ("resolved=True", d[d["resolved"] == True]),  # noqa: E712
         ("unresolved", d[d["resolved"] == False]),  # noqa: E712
         ("rc=0", d[d["exit_code"] == 0]),
@@ -1763,6 +1801,7 @@ def write_readme(data: dict[str, Any], report_dir: Path, figures: list[str]) -> 
                 [
                     key,
                     label,
+                    STAGE_SPAN.get(key, ""),
                     so["totals_s"][key],
                     f"{so['shares_pct'][key]:.2f}%",
                     so["per_run_mean_s"][key],
@@ -1770,13 +1809,29 @@ def write_readme(data: dict[str, Any], report_dir: Path, figures: list[str]) -> 
                     so["per_run_max_s"][key],
                 ]
             )
-        rows.append(["wall_s", "合计", so["total_wall_s"], "100%", "", "", ""])
-    lines.append(_md_table(["阶段", "说明", "合计 (s)", "占比", "每 run mean", "p50", "max"], rows))
+        rows.append(
+            [
+                "wall_s",
+                "合计",
+                "gateway run_task 开始 → 该 run gateway 结束（ended_at−started_at）",
+                so["total_wall_s"],
+                "100%",
+                "",
+                "",
+                "",
+            ]
+        )
+    lines.append(_md_table(["阶段", "说明", "起点 → 终点", "合计 (s)", "占比", "每 run mean", "p50", "max"], rows))
     lines.append("")
     lines.append(
         "口径：startup=run开始→create sandbox ok；boot=create ok→DSH首step/start；model=gateway Σ(upstream_done_at−upstream_started_at)；"
         "tool=DSH Σ(tool/result−tool/call)；framework_comm=DSH model−gateway model；dsh_overhead=DSH跨度−DSH模型−tool；eval=extra_info.eval.eval_execution_time；finalize=wall−其余7段。"
     )
+    lines.append("")
+    lines.append("各阶段耗时统计的起始点（起点/终点）：")
+    lines.append("")
+    for key, _label, _ in STAGE_LABELS:
+        lines.append(f"- `{key}`：{STAGE_SPAN.get(key, '')}")
     lines.append("")
     lines.append("")
     lines.append("### 1.1 与同事（xiaoyiran/两节点手册）对齐的拉起/销毁口径")
