@@ -8,6 +8,7 @@ import contextlib
 import importlib
 import json
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +33,7 @@ from .models import Manifest, validate_run_id
 def _add_gateway_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
     p.add_argument("--log-root", type=Path, default=Path("runs/record-logs"))
-    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--concurrency", "--max-concurrent-sessions", dest="concurrency", type=int, default=1)
     p.add_argument("--no-metrics", action="store_true")
     p.add_argument("--metrics-interval", type=float, default=1.0)
     p.add_argument("--metrics-dir", type=Path, default=None)
@@ -238,6 +239,18 @@ def build_parser() -> argparse.ArgumentParser:
     gw_record.add_argument("--recording-id", default=None)
     gw_record.add_argument("--dataset", type=Path, default=None)
     gw_record.add_argument(
+        "--parquet",
+        type=Path,
+        default=None,
+        help="real validation parquet (prompt + extra_info.tools_kwargs.task); pair with --task-config-path",
+    )
+    gw_record.add_argument(
+        "--task-config-path",
+        default=os.environ.get("TASK_CONFIG"),
+        help="framework task-config YAML (e.g. task_config_deepseek_harness_agentenv.yaml); task defaults "
+        "(agent/sandbox) are inherited from it instead of being repeated in the plugin (default: env TASK_CONFIG)",
+    )
+    gw_record.add_argument(
         "--upstream", required=True, help="vLLM OpenAI-compatible base URL, e.g. http://host:8080/v1"
     )
     gw_record.add_argument("--model-name", default=None)
@@ -247,14 +260,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("GATEWAY_TOKENIZER_PATH"),
         help="tokenizer.json path (or directory) for the served model",
     )
-    gw_record.add_argument("--tool-parser", default="deepseek_v4")
-    gw_record.add_argument("--hf-model-type", default="deepseek_v4")
+    gw_record.add_argument(
+        "--tool-parser",
+        default=os.environ.get("TOOL_PARSER", "qwen3_coder"),
+        help="gateway tool parser (default: env TOOL_PARSER or qwen3_coder, matching the real framework)",
+    )
+    gw_record.add_argument(
+        "--hf-model-type",
+        default=os.environ.get("HF_MODEL_TYPE", "qwen3_5"),
+        help="gateway hf_model_type (default: env HF_MODEL_TYPE or qwen3_5)",
+    )
     gw_record.add_argument(
         "--bind-address", default=None, help="UNI_AGENT_GATEWAY_BIND_ADDRESS (host the gateway binds)"
     )
     gw_record.add_argument("--upstream-timeout", type=float, default=900.0)
-    gw_record.add_argument("--session-temperature", type=float, default=0.0)
-    gw_record.add_argument("--session-max-tokens", type=int, default=8192)
+    gw_record.add_argument(
+        "--session-temperature",
+        type=float,
+        default=None,
+        help="session default temperature; omit to let the agent's own request / framework sampling params decide",
+    )
+    gw_record.add_argument(
+        "--session-max-tokens",
+        type=int,
+        default=None,
+        help="session default max_tokens; omit to let the agent's own request / framework sampling params decide",
+    )
     gw_record.add_argument("--reasoning-effort", default=None)
     gw_record.add_argument("--enable-thinking", action="store_true")
 
@@ -264,11 +295,24 @@ def build_parser() -> argparse.ArgumentParser:
     gw_replay.add_argument("--runs", nargs="*", default=None)
     gw_replay.add_argument("--replicas", type=int, default=1)
     gw_replay.add_argument("--tokenizer", default=os.environ.get("GATEWAY_TOKENIZER_PATH"))
-    gw_replay.add_argument("--tool-parser", default="deepseek_v4")
-    gw_replay.add_argument("--hf-model-type", default="deepseek_v4")
+    gw_replay.add_argument(
+        "--tool-parser",
+        default=os.environ.get("TOOL_PARSER", "qwen3_coder"),
+        help="gateway tool parser (default: env TOOL_PARSER or qwen3_coder)",
+    )
+    gw_replay.add_argument(
+        "--hf-model-type",
+        default=os.environ.get("HF_MODEL_TYPE", "qwen3_5"),
+        help="gateway hf_model_type (default: env HF_MODEL_TYPE or qwen3_5)",
+    )
+    gw_replay.add_argument(
+        "--task-config-path",
+        default=os.environ.get("TASK_CONFIG"),
+        help="framework task-config YAML (default: env TASK_CONFIG; recordings also remember the path)",
+    )
     gw_replay.add_argument("--bind-address", default=None)
-    gw_replay.add_argument("--session-temperature", type=float, default=0.0)
-    gw_replay.add_argument("--session-max-tokens", type=int, default=8192)
+    gw_replay.add_argument("--session-temperature", type=float, default=None)
+    gw_replay.add_argument("--session-max-tokens", type=int, default=None)
     gw_replay.add_argument("--reasoning-effort", default=None)
     gw_replay.add_argument("--enable-thinking", action="store_true")
     gw_replay.add_argument("--out", type=Path, default=None, help="write a JSON replay report here")
@@ -389,6 +433,44 @@ def _load_job(path: Path) -> dict[str, Any]:
         "imports": list(raw.get("imports") or []),
         "model_name": raw.get("model_name"),
     }
+
+
+def _load_parquet(path: Path, model_name: str | None, timeout_s: float | None) -> dict[str, Any]:
+    """Build run specs from a real validation parquet (prompt + extra_info.tools_kwargs.task).
+
+    Rows are the same shape the training framework consumes; task defaults
+    (agent/sandbox) come from the framework's task-config YAML via
+    ``--task-config-path``, not from the plugin.
+    """
+    import ast
+
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(path)
+    specs = []
+    for position, row in enumerate(table.to_pylist(), 1):
+        extra = row.get("extra_info")
+        if isinstance(extra, str):
+            extra = ast.literal_eval(extra)
+        task = ((extra or {}).get("tools_kwargs") or {}).get("task")
+        if not isinstance(task, dict) or not task.get("name"):
+            raise SystemExit(f"{path}:{position}: row needs extra_info.tools_kwargs.task with a 'name'")
+        if row.get("prompt") is not None:
+            task = {**task, "prompt": row["prompt"]}
+        meta = task.get("metadata") or {}
+        base = str(meta.get("instance_id") or task.get("name") or f"run-{position:04d}")
+        run_id = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-") or f"run-{position:04d}"
+        specs.append(
+            {
+                "run_id": run_id,
+                "task_config": task,
+                "model_name": model_name,
+                "timeout_s": timeout_s,
+            }
+        )
+    if not specs:
+        raise SystemExit(f"parquet {path} contains no rows")
+    return {"specs": specs, "imports": [], "model_name": model_name}
 
 
 def _load_dataset(path: Path, model_name: str | None, timeout_s: float | None) -> dict[str, Any]:
@@ -646,9 +728,15 @@ async def _cmd_record(args: argparse.Namespace) -> int:
     from . import runner
     from .store import RecordingWriter
 
-    if bool(args.job) == bool(args.dataset):
-        raise SystemExit("provide exactly one of --job or --dataset")
-    job = _load_job(args.job) if args.job else _load_dataset(args.dataset, args.model_name, args.timeout)
+    sources = [x for x in (args.job, args.dataset, getattr(args, "parquet", None)) if x]
+    if len(sources) != 1:
+        raise SystemExit("provide exactly one of --job, --dataset or --parquet")
+    if args.job:
+        job = _load_job(args.job)
+    elif args.dataset:
+        job = _load_dataset(args.dataset, args.model_name, args.timeout)
+    else:
+        job = _load_parquet(args.parquet, args.model_name, args.timeout)
     _import_modules(job["imports"])
 
     specs = [
@@ -926,6 +1014,16 @@ def _gateway_chat_template_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     return kwargs
 
 
+def _session_sampling_params(args: argparse.Namespace) -> dict[str, Any]:
+    """Session default sampling params; omitted keys let the agent/framework decide."""
+    params: dict[str, Any] = {}
+    if getattr(args, "session_temperature", None) is not None:
+        params["temperature"] = args.session_temperature
+    if getattr(args, "session_max_tokens", None) is not None:
+        params["max_tokens"] = args.session_max_tokens
+    return params
+
+
 async def _cmd_gw_record(args: argparse.Namespace) -> int:
     from . import gateway as gw
     from .store import RecordingWriter
@@ -965,9 +1063,10 @@ async def _cmd_gw_record(args: argparse.Namespace) -> int:
             log_root=args.log_root,
             concurrency=args.concurrency,
             upstream_timeout=args.upstream_timeout,
-            session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
+            session_sampling_params=_session_sampling_params(args),
             run_notes={"imports": job["imports"], "mode": "gateway"},
             sandbox_tag=sandbox_tag,
+            task_config_path=getattr(args, "task_config_path", None),
         )
     manifest_path = writer.finalize({outcome.run_id: outcome for outcome in outcomes})
     print(f"recording: {manifest_path}")
@@ -1053,8 +1152,9 @@ async def _cmd_gw_replay(args: argparse.Namespace) -> int:
             pace_wall=args.pace_wall,
             replay_eval=getattr(args, "replay_eval", True),
             pool_path=getattr(args, "pool_json", None),
-            session_sampling_params={"temperature": args.session_temperature, "max_tokens": args.session_max_tokens},
+            session_sampling_params=_session_sampling_params(args),
             sandbox_tag=sandbox_tag,
+            task_config_path=getattr(args, "task_config_path", None),
         )
     report: dict[str, Any] = {"recording_id": recording.recording_id, "run_map": run_map, "runs": [], "passed": True}
     replay_eval = bool(getattr(args, "replay_eval", True))

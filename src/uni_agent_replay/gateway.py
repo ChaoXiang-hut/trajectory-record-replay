@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -156,14 +157,31 @@ class RecordingLLMClient:
         *,
         tokenizer: Any = None,
         model_name: str | None = None,
-        supports_agent_context: bool = False,
+        supports_agent_context: bool | None = None,
+        lazy_runs: bool = True,
     ) -> None:
         self._inner = inner
         self._writer = writer
         self._tokenizer = tokenizer
         self._model_name = model_name
+        # Preserve whatever the real client advertises so the gateway does not
+        # change behaviour just because it was wrapped.
+        if supports_agent_context is None:
+            supports_agent_context = bool(getattr(inner, "supports_agent_context", False))
         self.supports_agent_context = supports_agent_context
+        # Framework mode (real training) calls the backend with a gateway
+        # session id it never pre-declared; job mode predeclares every run.
+        self._lazy_runs = lazy_runs
         self._stats: dict[str, dict[str, int]] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        # Forward any other attribute the gateway/verl may read from the client.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        inner = self.__dict__.get("_inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
 
     def stats(self) -> dict[str, dict[str, int]]:
         return {run_id: dict(entry) for run_id, entry in self._stats.items()}
@@ -186,24 +204,56 @@ class RecordingLLMClient:
         mm_processor_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> Any:
-        run_id = str(request_id)
+        request_id_str = str(request_id)
+        run_id = request_id_str
         try:
             run_writer = self._writer.run(run_id)
         except KeyError:
-            # Not a tracked run: forward without recording.
-            return await self._inner.generate(
-                request_id=request_id,
-                prompt_ids=prompt_ids,
-                sampling_params=sampling_params,
-                image_data=image_data,
-                video_data=video_data,
-                audio_data=audio_data,
-                mm_processor_kwargs=mm_processor_kwargs,
-                **kwargs,
-            )
+            if self._lazy_runs:
+                # Real framework mode: map the gateway session id to a stable
+                # recording run id and create its run directory lazily.
+                from .run_context import session_run_id
+
+                run_id = session_run_id(request_id_str)
+                try:
+                    run_writer = self._writer.run(run_id)
+                except KeyError:
+                    from .models import RunMeta, now_iso
+
+                    m = re.match(r"^session-sample-(\d+)-rollout-(\d+)-", request_id_str)
+                    notes: dict[str, Any] = {
+                        "mode": "framework",
+                        "session_id": request_id_str,
+                    }
+                    if m:
+                        notes["sample_index"] = int(m.group(1))
+                        notes["rollout_index"] = int(m.group(2))
+                    run_writer = self._writer.ensure_run(
+                        run_id,
+                        RunMeta(
+                            run_id=run_id,
+                            created_at=now_iso(),
+                            task_config={"name": "framework-session"},
+                            model_name=self._model_name,
+                            notes=notes,
+                        ),
+                    )
+            else:
+                # Not a tracked run: forward without recording.
+                return await self._inner.generate(
+                    request_id=request_id,
+                    prompt_ids=prompt_ids,
+                    sampling_params=sampling_params,
+                    image_data=image_data,
+                    video_data=video_data,
+                    audio_data=audio_data,
+                    mm_processor_kwargs=mm_processor_kwargs,
+                    **kwargs,
+                )
 
         request_payload = {
-            "request_id": run_id,
+            "request_id": request_id_str,
+            "run_id": run_id,
             "prompt_ids": [int(t) for t in prompt_ids],
             "sampling_params": dict(sampling_params),
             "has_image": image_data is not None,
@@ -234,7 +284,7 @@ class RecordingLLMClient:
             complete=False,
         )
         try:
-            output = await self._inner.generate(
+            output = self._inner.generate(
                 request_id=request_id,
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
@@ -244,6 +294,11 @@ class RecordingLLMClient:
                 mm_processor_kwargs=mm_processor_kwargs,
                 **kwargs,
             )
+            # The real training path may hand us a Ray remote handle: its
+            # generate() returns an ObjectRef (awaitable); a local client
+            # returns a coroutine.
+            if inspect.isawaitable(output):
+                output = await output
         except BaseException as exc:
             record.error = f"upstream {type(exc).__name__}: {exc}"
             record.upstream_done_at = time.time()
@@ -268,6 +323,8 @@ class RecordingLLMClient:
             record.response_sha256 = sha256_bytes(blob)
             record.complete = True
             await run_writer.commit_exchange(record, body)
+            with contextlib.suppress(Exception):
+                self._writer.flush_manifest()
         except Exception:
             run_writer.mark_poisoned(f"could not persist exchange {record.index}")
             logger.exception("run %s: failed to persist exchange %d", run_id, record.index)
@@ -277,6 +334,8 @@ class RecordingLLMClient:
     async def _commit_incomplete(self, run_id: str, run_writer: Any, record: ExchangeRecord, body: bytes) -> None:
         try:
             await run_writer.commit_exchange(record, body)
+            with contextlib.suppress(Exception):
+                self._writer.flush_manifest()
         except Exception:
             run_writer.mark_poisoned(f"could not persist exchange {record.index}")
             logger.exception("run %s: failed to persist exchange %d", run_id, record.index)
@@ -338,6 +397,7 @@ class ReplayLLMClient:
         self._pacing = pacing
         self._pacing_max_s = pacing_max_s
         self._replay_errors = replay_errors
+        self.supports_agent_context = False
         # Wall-clock pacing (optional): align the replay with the recorded
         # request timeline (relative to each run's first model call) instead of
         # sleeping the recorded service time per call; preserves inter-request
@@ -386,6 +446,18 @@ class ReplayLLMClient:
             out[run_id] = [dict(r) for r in sorted(rows, key=lambda r: r["started_at"])]
         return out
 
+    def _resolve_replay_id(self, request_id: str) -> tuple[str, str] | None:
+        """Map a replay request id (possibly a framework uuid session id) to its state."""
+        if request_id in self._run_map:
+            return request_id, self._run_map[request_id]
+        from .run_context import session_run_id
+
+        normalized = session_run_id(request_id)
+        recorded_id = self._run_map.get(normalized)
+        if recorded_id is not None:
+            return normalized, recorded_id
+        return None
+
     def _record_miss(self, replay_id: str, message: str, summary: RequestSummary) -> None:
         self._miss_counts[replay_id] = self._miss_counts.get(replay_id, 0) + 1
         examples = self._miss_examples.setdefault(replay_id, [])
@@ -404,11 +476,13 @@ class ReplayLLMClient:
         mm_processor_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> TokenOutputView:
-        replay_id = str(request_id)
-        recorded_id = self._run_map.get(replay_id)
+        resolved = self._resolve_replay_id(str(request_id))
+        if resolved is None:
+            raise RuntimeError(f"replay: unknown gateway session {request_id!r}")
+        replay_id, recorded_id = resolved
         state = self._states.get(replay_id)
-        if recorded_id is None or state is None or recorded_id not in self._recording_run_ids:
-            raise RuntimeError(f"replay: unknown gateway session {replay_id!r}")
+        if state is None or recorded_id not in self._recording_run_ids:
+            raise RuntimeError(f"replay: unknown gateway session {request_id!r}")
         arrived = time.time()
         summary = gateway_request_summary(prompt_ids, sampling_params, self._tokenizer)
         try:
@@ -660,6 +734,81 @@ class GatewayRunSpec:
     task_config: dict[str, Any]
     model_name: str | None = None
     timeout_s: float | None = None
+    task_config_path: str | None = None
+
+
+def _spec_proxy_ports(specs: Sequence[GatewayRunSpec]) -> list[int]:
+    """AgentEnv proxy_port values declared by task configs (gateway reverse tunnel)."""
+    ports: set[int] = set()
+    for spec in specs:
+        sandbox = spec.task_config.get("sandbox") if isinstance(spec.task_config, dict) else None
+        kwargs = sandbox.get("sandbox_kwargs") if isinstance(sandbox, dict) else None
+        port = kwargs.get("proxy_port") if isinstance(kwargs, dict) else None
+        if isinstance(port, int) and not isinstance(port, bool) and 2 <= port <= 65535:
+            ports.add(port)
+    return sorted(ports)
+
+
+async def _start_proxy_port_forwarders(
+    actor: Any, specs: Sequence[GatewayRunSpec], bind_address: str | None
+) -> list[Any]:
+    """Expose the actor's ephemeral port on the task's proxy_port when configured.
+
+    The real framework's task_runner rewrites ``agent.model.base_url`` to
+    ``http://<gateway-host>:<proxy_port>/sessions/<id>/v1`` for AgentEnv tasks
+    declaring ``sandbox_kwargs.proxy_port``.  The actual gateway actor binds an
+    ephemeral port, so we forward proxy_port -> actor port locally.
+    """
+    ports = _spec_proxy_ports(specs)
+    actor_port = getattr(actor, "_server_port", None)
+    if not ports or not actor_port:
+        return []
+    host = bind_address or getattr(actor, "_server_address", None) or "0.0.0.0"
+    target_host = getattr(actor, "_server_address", None) or "127.0.0.1"
+    if target_host in ("0.0.0.0", "::"):
+        target_host = "127.0.0.1"
+    servers: list[Any] = []
+
+    async def _proxy(local_reader: asyncio.StreamReader, local_writer: asyncio.StreamWriter) -> None:
+        try:
+            remote_reader, remote_writer = await asyncio.open_connection(target_host, actor_port)
+        except Exception:
+            local_writer.close()
+            return
+
+        async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    data = await src.read(65536)
+                    if not data:
+                        break
+                    dst.write(data)
+                    await dst.drain()
+            except Exception:
+                pass
+            finally:
+                with contextlib.suppress(Exception):
+                    dst.close()
+
+        await asyncio.gather(_pipe(local_reader, remote_writer), _pipe(remote_reader, local_writer))
+
+    for port in ports:
+        try:
+            server = await asyncio.start_server(_proxy, host=host, port=port)
+            servers.append(server)
+            logger.info("proxy_port %s: forwarding to gateway %s:%s", port, target_host, actor_port)
+        except OSError as exc:
+            logger.warning("proxy_port %s could not be bound on %s: %s", port, host, exc)
+    return servers
+
+
+async def _stop_proxy_port_forwarders(servers: Sequence[Any]) -> None:
+    for server in servers:
+        with contextlib.suppress(Exception):
+            server.close()
+    for server in servers:
+        with contextlib.suppress(Exception):
+            await server.wait_closed()
 
 
 def _agent_name(task_config: Mapping[str, Any]) -> str | None:
@@ -812,6 +961,7 @@ async def _run_gateway_spec(
                     tools_kwargs={"task": task_cfg},
                     raw_prompt=spec.task_config.get("prompt"),
                     sample_index=None,
+                    task_config_path=spec.task_config_path,
                     api_key="EMPTY",
                     model_name=spec.model_name or default_model_name,
                 )
@@ -891,6 +1041,7 @@ async def record_runs_gateway(
     session_sampling_params: Mapping[str, Any] | None = None,
     run_notes: Mapping[str, Any] | None = None,
     sandbox_tag: str | None = None,
+    task_config_path: str | None = None,
 ) -> list[RunOutcome]:
     """Run specs through the real GatewayActor, recording at gateway<->llmserver."""
     _gateway_bind(bind_address)
@@ -909,7 +1060,10 @@ async def record_runs_gateway(
     actor = create_gateway_actor(config, backend)
     await actor.start()
     specs = list(specs)
+    forwarders = await _start_proxy_port_forwarders(actor, specs, bind_address)
     notes = dict(run_notes or {})
+    if task_config_path:
+        notes["task_config_path"] = str(task_config_path)
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _run_one(spec: GatewayRunSpec) -> RunOutcome:
@@ -929,6 +1083,7 @@ async def record_runs_gateway(
                 task_config=with_sandbox_metadata(spec.task_config, tag=sandbox_tag, run_id=spec.run_id),
                 model_name=spec.model_name,
                 timeout_s=spec.timeout_s,
+                task_config_path=spec.task_config_path or task_config_path,
             )
             return await _run_gateway_spec(
                 actor,
@@ -941,6 +1096,7 @@ async def record_runs_gateway(
     try:
         outcomes = list(await asyncio.gather(*(_run_one(spec) for spec in specs)))
     finally:
+        await _stop_proxy_port_forwarders(forwarders)
         with contextlib.suppress(Exception):
             await actor.shutdown()
         with contextlib.suppress(Exception):
@@ -984,6 +1140,7 @@ async def replay_runs_gateway(
     pool_path: str | os.PathLike[str] | None = None,
     session_sampling_params: Mapping[str, Any] | None = None,
     sandbox_tag: str | None = None,
+    task_config_path: str | None = None,
 ) -> tuple[list[RunOutcome], dict[str, str]]:
     """Replay recorded runs through the real GatewayActor with no model at all.
 
@@ -1004,12 +1161,14 @@ async def replay_runs_gateway(
         task_cfg = meta.task_config
         if replay_eval:
             task_cfg = with_replay_eval(task_cfg, pool=pool)
+        run_task_config_path = task_config_path or (meta.notes or {}).get("task_config_path")
         specs.append(
             GatewayRunSpec(
                 run_id=replay_id,
                 task_config=with_sandbox_metadata(task_cfg, tag=sandbox_tag, run_id=replay_id),
                 model_name=meta.model_name,
                 timeout_s=timeout_s,
+                task_config_path=run_task_config_path,
             )
         )
     if not specs:
@@ -1038,6 +1197,7 @@ async def replay_runs_gateway(
         backend.enable_wall_pacing()
     actor = create_gateway_actor(config, backend)
     await actor.start()
+    forwarders = await _start_proxy_port_forwarders(actor, specs, bind_address)
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _run_one(spec: GatewayRunSpec) -> RunOutcome:
@@ -1057,6 +1217,7 @@ async def replay_runs_gateway(
         for outcome in outcomes:
             outcome.timeline = timing.get(outcome.run_id, [])
     finally:
+        await _stop_proxy_port_forwarders(forwarders)
         with contextlib.suppress(Exception):
             await actor.shutdown()
     for spec, outcome in zip(specs, outcomes, strict=True):

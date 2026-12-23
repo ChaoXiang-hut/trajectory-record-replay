@@ -20,6 +20,7 @@ recording simply fails to load.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import json
 import logging
@@ -39,6 +40,7 @@ from .models import (
     RunOutcome,
     RunSummary,
     mark_retry_flags,
+    now_iso,
     validate_run_id,
 )
 
@@ -236,9 +238,15 @@ def _write_exchange_files(
 
 
 class RecordingWriter:
-    """Creates one recording under ``<root>/<recording_id>/``."""
+    """Creates one recording under ``<root>/<recording_id>/``.
 
-    def __init__(self, root: Path, recording_id: str, manifest: Manifest):
+    Runs may be pre-declared with ``begin_run`` (job mode) or created lazily
+    with ``ensure_run`` (real framework mode, keyed by gateway session id).
+    A lazy writer registers an ``atexit`` finalize so the manifest lands when
+    the training process exits; explicit ``finalize`` stays idempotent.
+    """
+
+    def __init__(self, root: Path, recording_id: str, manifest: Manifest, *, auto_finalize: bool = True):
         validate_run_id(recording_id)
         self.root = Path(root)
         self.recording_id = recording_id
@@ -249,6 +257,18 @@ class RecordingWriter:
         self._runs_dir.mkdir(parents=True, exist_ok=False)
         self._manifest = manifest
         self._runs: dict[str, RunWriter] = {}
+        self._finalized = False
+        if auto_finalize:
+            atexit.register(self._finalize_on_exit)
+
+    def _finalize_on_exit(self) -> None:
+        if self._finalized:
+            return
+        try:
+            self.flush_manifest()
+            self.finalize()
+        except Exception:  # never mask the real exit status
+            logger.exception("recording %s: atexit finalize failed", self.recording_id)
 
     def begin_run(self, meta: RunMeta) -> RunWriter:
         if meta.run_id in self._runs:
@@ -257,14 +277,54 @@ class RecordingWriter:
         self._runs[meta.run_id] = writer
         return writer
 
+    def ensure_run(self, run_id: str, meta: RunMeta | None = None) -> RunWriter:
+        """Return the run writer, creating it lazily from the run-context registry."""
+        existing = self._runs.get(run_id)
+        if existing is not None:
+            return existing
+        if meta is None:
+            from .run_context import get_run_context
+
+            ctx = get_run_context(run_id)
+            if not ctx:
+                # Framework session ids carry a fresh uuid; the context was
+                # noted under the raw session id before normalization.
+
+                from .run_context import find_context_for_run_id
+
+                ctx = find_context_for_run_id(run_id)
+            task_config = ctx.get("task_config") if isinstance(ctx.get("task_config"), dict) else {}
+            if not task_config:
+                task_config = {"name": ctx.get("task_name") or "unknown", "prompt": ctx.get("prompt")}
+            meta = RunMeta(
+                run_id=run_id,
+                created_at=now_iso(),
+                task_config=task_config,
+                model_name=ctx.get("model_name"),
+                agent_name=ctx.get("agent_name"),
+                notes={k: v for k, v in ctx.items() if k not in {"task_config", "model_name", "agent_name"}},
+            )
+        return self.begin_run(meta)
+
     def run(self, run_id: str) -> RunWriter:
         try:
             return self._runs[run_id]
         except KeyError:
             raise KeyError(f"unknown run {run_id!r}") from None
 
-    def finalize(self, outcomes: dict[str, RunOutcome]) -> Path:
+    def flush_manifest(self) -> Path:
+        """Write an intermediate manifest (complete=False) so partial progress is visible."""
+        self._manifest.runs = [self._runs[run_id].summary(None) for run_id in sorted(self._runs)]
+        self._manifest.complete = False
+        path = self.dir / _MANIFEST_FILE
+        _atomic_write_json(path, self._manifest.as_dict())
+        return path
+
+    def finalize(self, outcomes: dict[str, RunOutcome] | None = None) -> Path:
         """Write the manifest; the recording is replayable only after this."""
+        if self._finalized and (self.dir / _MANIFEST_FILE).exists():
+            return self.dir / _MANIFEST_FILE
+        outcomes = outcomes or {}
         for run_id, run_writer in self._runs.items():
             run_writer.finalize_records()
             dupes = run_writer.duplicate_digests()
@@ -279,6 +339,7 @@ class RecordingWriter:
         self._manifest.complete = all(r.complete for r in self._manifest.runs)
         path = self.dir / _MANIFEST_FILE
         _atomic_write_json(path, self._manifest.as_dict())
+        self._finalized = True
         return path
 
 

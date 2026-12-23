@@ -1,0 +1,48 @@
+# Copied from the real training framework (uni-agent-dsh-commit/examples/deepseek_harness)
+# and adapted for the record/replay plugin: conda_env_path added (matches real validation).
+# Select with TASK_CONFIG when running run_train.sh.
+# Configure AGENTENV_API_URL, AGENTENV_SANDBOX_URL, and AGENTENV_API_KEY on
+# the rollout workers. The AgentEnv deployment must be able to pull both
+# the sample's task image and the DSH tool image. See AGENTENV.md for
+# preparing samples with instance-tagged registry images.
+- name: swe_rebench
+  sandbox:
+    provider: agentenv
+    runtime_timeout: 7200
+    # Pre-provisioned tool volume: attach is an O(1) bind instead of pulling and
+    # materializing the image per sandbox. Create the volume once on the
+    # deployment and bump its name when the DSH tool image changes. The image
+    # form (source: {"image": ...}) is still supported per mount.
+    image_mounts:
+      - volume: dsh-tool-vol-v3
+        mount_path: /opt/dsh
+    executable_paths:
+      dsh: /opt/dsh/bin/dsh
+      node: /opt/dsh/bin/node
+  agent:
+    name: deepseek_harness
+    run_timeout: 7200
+    conda_env_path: /opt/miniconda3/envs/testbed
+    tool_mode: minimal
+    step_limit: 100
+
+- name: swe_bench
+  sandbox:
+    provider: agentenv
+    runtime_timeout: 7200
+    # Pre-provisioned tool volume: attach is an O(1) bind instead of pulling and
+    # materializing the image per sandbox. Create the volume once on the
+    # deployment and bump its name when the DSH tool image changes. The image
+    # form (source: {"image": ...}) is still supported per mount.
+    image_mounts:
+      - volume: dsh-tool-vol-v3
+        mount_path: /opt/dsh
+    executable_paths:
+      dsh: /opt/dsh/bin/dsh
+      node: /opt/dsh/bin/node
+  agent:
+    name: deepseek_harness
+    run_timeout: 7200
+    conda_env_path: /opt/miniconda3/envs/testbed
+    tool_mode: minimal
+    step_limit: 100
