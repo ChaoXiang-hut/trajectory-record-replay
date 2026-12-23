@@ -96,7 +96,7 @@ class ServerLogLifecycleTailer:
 
     def _run(self) -> None:
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.out_path.open("ab") as out_fh:
+        with self.out_path.open("a", encoding="utf-8") as out_fh:
             while not self._stop.is_set():
                 self._drain(out_fh)
                 self._stop.wait(self.poll_s)
