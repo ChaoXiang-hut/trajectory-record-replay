@@ -28,6 +28,16 @@ The stage definitions follow the recording analysis:
 
 All statistics use the host wall clock in seconds. Guest-clock events from the
 DSH ``session.jsonl`` are anchored on host time via the first gateway request.
+
+Colleague-aligned launch / destroy columns (same definition as the two-node
+report scripts in ``xiaoyiran/``):
+
+* ``create_server_s``  AgentEnv server ``creating sandbox`` -> ``sandbox launch
+  completed`` (ms from server.log / create_sandboxes.jsonl)
+* ``launch_s``         sandbox ``created_ts`` -> DSH ``session.jsonl``
+  ``createdAt`` (sandbox created -> agent session starts)
+* ``destroy_tail_s``   last DSH session event -> sandbox lifecycle end
+  (``ended_at`` / delete completion)
 """
 
 from __future__ import annotations
@@ -200,10 +210,13 @@ def _dsh_from_events(events: list[dict[str, Any]]) -> dict[str, Any] | None:
     tool_calls: dict[str, dict[str, Any]] = {}
     tool_durations: dict[str, list[float]] = defaultdict(list)
     all_ts: list[float] = []
+    created_at: float | None = None
     for e in events:
         etype = e.get("type")
         if not isinstance(etype, str):
             continue
+        if etype == "session" and isinstance(e.get("createdAt"), (int, float)):
+            created_at = float(e["createdAt"]) / 1000.0
         raw_t = e.get("time")
         tm: float | None = None
         if isinstance(raw_t, (int, float)):
@@ -245,11 +258,19 @@ def _dsh_from_events(events: list[dict[str, Any]]) -> dict[str, Any] | None:
         "first_step": first_step,
         "steps": len(steps),
         "tool_durations": dict(tool_durations),
+        "created_at": created_at,
     }
 
 
 def _read_task_log(log_path: Path) -> dict[str, float | None]:
-    out: dict[str, float | None] = {"start": None, "create_ok": None, "dsh_done": None, "done": None}
+    out: dict[str, Any] = {
+        "start": None,
+        "create_ok": None,
+        "dsh_done": None,
+        "done": None,
+        "sandbox_id": None,
+        "copy_ms": None,
+    }
     if not log_path.is_file():
         return out
     with log_path.open(encoding="utf-8", errors="replace") as fh:
@@ -263,6 +284,9 @@ def _read_task_log(log_path: Path) -> dict[str, float | None]:
                 t = _parse_host_ts(line, CRE_OK)
                 if t is not None:
                     out["create_ok"] = t
+                    m_sid = re.search(r"sandbox_id=([0-9a-f-]+)", line)
+                    if m_sid:
+                        out["sandbox_id"] = m_sid.group(1)
             if out["dsh_done"] is None:
                 t = _parse_host_ts(line, DSH_DONE)
                 if t is not None:
@@ -272,6 +296,139 @@ def _read_task_log(log_path: Path) -> dict[str, float | None]:
                 if t is not None:
                     out["done"] = t
     return out
+
+
+# ---------------------------------------------------------------------------
+# colleague-aligned launch / destroy helpers (xiaoyiran/口径)
+# ---------------------------------------------------------------------------
+_SERVER_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)")
+
+
+def _empty_lifecycle() -> dict[str, float | None]:
+    return {"creating": None, "launched": None, "delete_started": None, "deleted": None}
+
+
+_SERVER_CREATING = re.compile(r"sandbox_id=([0-9a-f-]+)")
+_SERVER_LAUNCHED = re.compile(r"sandbox_id=([0-9a-f-]+)")
+_SERVER_DELETED = re.compile(r"sandbox_id=([0-9a-f-]+)")
+
+
+def _server_ts(line: str) -> float | None:
+    m = _SERVER_TS.match(line)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1)[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _parse_server_lifecycle(path: Path) -> dict[str, dict[str, float | None]]:
+    """Extract per-sandbox server-side lifecycle timestamps from AgentEnv server.log.
+
+    Mirrors the colleague's create_ms = creating sandbox -> sandbox launch
+    completed and gives delete completion for the destroy tail.
+    """
+    out: dict[str, dict[str, float | None]] = {}
+    if not path.is_file():
+        return out
+    try:
+        fh = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    with fh:
+        for line in fh:
+            if "sandbox_id=" not in line:
+                continue
+            if "creating sandbox" in line:
+                ts = _server_ts(line)
+                m = _SERVER_CREATING.search(line)
+                if ts is not None and m:
+                    out.setdefault(
+                        m.group(1), {"creating": None, "launched": None, "delete_started": None, "deleted": None}
+                    )["creating"] = ts
+            elif "sandbox launch completed" in line:
+                ts = _server_ts(line)
+                m = _SERVER_LAUNCHED.search(line)
+                if ts is not None and m:
+                    out.setdefault(
+                        m.group(1), {"creating": None, "launched": None, "delete_started": None, "deleted": None}
+                    )["launched"] = ts
+            elif "deleting sandbox" in line:
+                ts = _server_ts(line)
+                m = _SERVER_DELETED.search(line)
+                if ts is not None and m:
+                    out.setdefault(
+                        m.group(1), {"creating": None, "launched": None, "delete_started": None, "deleted": None}
+                    )["delete_started"] = ts
+            elif "sandbox deleted" in line:
+                ts = _server_ts(line)
+                m = _SERVER_DELETED.search(line)
+                if ts is not None and m:
+                    out.setdefault(
+                        m.group(1), {"creating": None, "launched": None, "delete_started": None, "deleted": None}
+                    )["deleted"] = ts
+    return out
+
+
+def _parse_server_lifecycle_json(path: Path) -> dict[str, dict[str, float | None]]:
+    """Per-sandbox lifecycle rows written by the 113 collector (server_lifecycle.jsonl)."""
+    out: dict[str, dict[str, float | None]] = {}
+    for d in _load_jsonl(path):
+        sid = d.get("sandbox_id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        rec = out.setdefault(sid, _empty_lifecycle())
+        for key in ("creating", "launched", "delete_started", "deleted"):
+            v = d.get(key)
+            if isinstance(v, (int, float)):
+                rec[key] = float(v)
+    return out
+
+
+def _parse_iso_utc(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    txt = value.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    for cand in (txt[:26] + "+00:00" if len(txt) > 26 and txt[19] == "." else txt, txt[:19] + "+00:00"):
+        try:
+            dt = datetime.fromisoformat(cand.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _sandbox_lifecycle_from_metrics(metrics_dir: Path) -> dict[str, dict[str, Any]]:
+    """Per-sandbox lifecycle (started_at/end_at) from collector per_sandbox.jsonl."""
+    out: dict[str, dict[str, Any]] = {}
+    for d in _load_jsonl(metrics_dir / "per_sandbox.jsonl"):
+        sid = d.get("sandbox_id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        alias = d.get("alias") or ""
+        tag = d.get("owner_tag")
+        if not ((isinstance(tag, str) and tag) or alias.startswith("swb-")):
+            continue
+        rec = out.setdefault(sid, {"started_at": None, "end_at": None, "alias": alias})
+        st = _parse_iso_utc(d.get("started_at"))
+        en = _parse_iso_utc(d.get("end_at"))
+        if st is not None:
+            rec["started_at"] = st
+        if en is not None:
+            rec["end_at"] = en
+    return out
+
+
+def _created_at_from_dsh(dsh: dict[str, Any] | None) -> float | None:
+    if not dsh:
+        return None
+    v = dsh.get("created_at")
+    return float(v) if isinstance(v, (int, float)) else None
 
 
 def _pct(values: list[float], p: float) -> float | None:
@@ -596,6 +753,14 @@ def analyze(
     tool_by_run: dict[tuple[str, str], dict[str, Any]] = {}
     exch_latency: list[tuple[float, float]] = []
     all_model_lat: list[float] = []
+    # colleague-aligned launch/destroy inputs
+    server_lc = _parse_server_lifecycle_json(metrics_dir / "server_lifecycle.jsonl")
+    for sid, rec in _parse_server_lifecycle(metrics_dir / "server.log").items():
+        cur = server_lc.setdefault(sid, _empty_lifecycle())
+        for key in ("creating", "launched", "delete_started", "deleted"):
+            if cur.get(key) is None and rec.get(key) is not None:
+                cur[key] = rec[key]
+    sb_lc = _sandbox_lifecycle_from_metrics(metrics_dir)
 
     for run_id in sorted(run_ids):
         outcome = outcomes_by_id[run_id]
@@ -665,6 +830,33 @@ def analyze(
             boot = dsh_model = tool_s = overhead = fw_comm = None
             steps = None
         eval_s = float(ev.get("eval_execution_time") or 0.0)
+        # --- colleague-aligned launch / destroy (xiaoyiran口径) ---
+        sb_id = tl.get("sandbox_id")
+        lc = sb_lc.get(str(sb_id)) if sb_id else None
+        slc = server_lc.get(str(sb_id)) if sb_id else None
+        create_server_s = None
+        if slc and slc.get("creating") is not None and slc.get("launched") is not None:
+            create_server_s = max(0.0, float(slc["launched"]) - float(slc["creating"]))
+        launch_s = None
+        dsh_created = dsh.get("created_at") if dsh else None
+        if isinstance(dsh_created, (int, float)):
+            sandbox_created = lc.get("started_at") if lc else None
+            if sandbox_created is None:
+                sandbox_created = t_create
+            if sandbox_created is not None:
+                launch_s = max(0.0, float(dsh_created) - float(sandbox_created))
+        destroy_tail_s = None
+        if dsh and isinstance(dsh.get("t1"), (int, float)):
+            # Actual delete completion only (server_lifecycle.jsonl / server.log).
+            # The API ``endAt`` (per_sandbox.end_at) is the *scheduled expiry*,
+            # not the kill time, so it must not be used here.
+            end_ts = None
+            if slc and slc.get("deleted") is not None:
+                end_ts = float(slc["deleted"])
+            elif slc and slc.get("delete_started") is not None:
+                end_ts = float(slc["delete_started"])
+            if end_ts is not None:
+                destroy_tail_s = max(0.0, end_ts - float(dsh["t1"]))
         parts = [startup, boot, gw_model, tool_s, overhead, eval_s, fw_comm]
         if any(p is None for p in parts):
             finalize = None
@@ -700,6 +892,9 @@ def analyze(
                 "eval_s": round(eval_s, 3),
                 "eval_completed": bool(ev.get("eval_completed")),
                 "finalize_s": round(finalize, 2) if finalize is not None else "",
+                "create_server_s": round(create_server_s, 3) if create_server_s is not None else "",
+                "launch_s": round(launch_s, 2) if launch_s is not None else "",
+                "destroy_tail_s": round(destroy_tail_s, 2) if destroy_tail_s is not None else "",
                 "steps": steps if steps is not None else "",
                 "model_p50_s": round(statistics.median(lat_s), 2) if lat_s else "",
                 "model_p95_s": round(_pct(lat_s, 0.95), 2) if lat_s else "",
@@ -730,6 +925,9 @@ def analyze(
                 "eval_s": round(eval_s, 3),
                 "framework_comm_s": round(fw_comm, 2) if fw_comm is not None else 0.0,
                 "finalize_s": round(finalize, 2) if finalize is not None else 0.0,
+                "create_server_s": round(create_server_s, 3) if create_server_s is not None else "",
+                "launch_s": round(launch_s, 2) if launch_s is not None else "",
+                "destroy_tail_s": round(destroy_tail_s, 2) if destroy_tail_s is not None else "",
             }
         )
 
@@ -923,6 +1121,9 @@ def _write_tables(data: dict[str, Any], out: Path) -> None:
         "eval_s": _stats(nums("eval_s")),
         "framework_comm_s": _stats(nums("framework_comm_s")),
         "model_latency_p50_s": _stats(nums("model_p50_s")),
+        "create_server_s": _stats(nums("create_server_s")),
+        "launch_s": _stats(nums("launch_s")),
+        "destroy_tail_s": _stats(nums("destroy_tail_s")),
         "prompt_tokens_total": _stats(nums("prompt_tokens_total")),
         "completion_tokens_total": _stats(nums("completion_tokens_total")),
         "run_window_iso": [_iso(data["run_window"][0]), _iso(data["run_window"][1])],
@@ -1037,7 +1238,14 @@ def _write_report(
         try:
             import shutil
 
-            for name in ("system.jsonl", "resources.jsonl", "per_sandbox.jsonl", "cgroup_slots.jsonl"):
+            for name in (
+                "system.jsonl",
+                "resources.jsonl",
+                "per_sandbox.jsonl",
+                "cgroup_slots.jsonl",
+                "server_lifecycle.jsonl",
+                "server.log",
+            ):
                 src = host_metrics_dir / name
                 if src.is_file():
                     shutil.copy2(src, data_dir / f"host_{name}")
@@ -1566,6 +1774,31 @@ def write_readme(data: dict[str, Any], report_dir: Path, figures: list[str]) -> 
         "tool=DSH Σ(tool/result−tool/call)；framework_comm=DSH model−gateway model；dsh_overhead=DSH跨度−DSH模型−tool；eval=extra_info.eval.eval_execution_time；finalize=wall−其余7段。"
     )
     lines.append("")
+    lines.append("")
+    lines.append("### 1.1 与同事（xiaoyiran/两节点手册）对齐的拉起/销毁口径")
+    lines.append("")
+    al_rows = []
+    for key, label in (
+        (
+            "create_server_s",
+            "create_server_s = server.log creating sandbox→sandbox launch completed（服务端纯 create）",
+        ),
+        ("launch_s", "launch_s = 沙箱 lifecycle started_at→DSH session.jsonl createdAt（沙箱创建完成→agent 会话开始）"),
+        ("destroy_tail_s", "destroy_tail_s = DSH 最后事件→沙箱 lifecycle end/delete 完成（销毁尾部）"),
+    ):
+        st_ = ov.get(key) or {}
+        al_rows.append(
+            [
+                label,
+                st_.get("n", 0),
+                st_.get("mean", ""),
+                st_.get("p50", ""),
+                st_.get("p95", ""),
+                st_.get("max", ""),
+            ]
+        )
+    lines.append(_md_table(["口径", "n", "mean", "p50", "p95", "max"], al_rows))
+    lines.append("")
     lines.append("## 2. 资源占用（113 宿主采集，仅统计本任务 owner sandbox 的 guest / 并发数）")
     lines.append("")
     hm = ov["host_metrics"]
@@ -1669,6 +1902,9 @@ def write_readme(data: dict[str, Any], report_dir: Path, figures: list[str]) -> 
                 x["dsh_overhead_s"],
                 x["eval_s"],
                 x["finalize_s"],
+                x.get("create_server_s", ""),
+                x.get("launch_s", ""),
+                x.get("destroy_tail_s", ""),
             ]
         )
     lines.append(
@@ -1688,6 +1924,9 @@ def write_readme(data: dict[str, Any], report_dir: Path, figures: list[str]) -> 
                 "dsh_ovh",
                 "eval",
                 "finalize",
+                "create_srv",
+                "launch",
+                "destroy_tail",
             ],
             rows,
         )

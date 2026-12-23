@@ -37,6 +37,7 @@ from .cgroup import (
     summarize_fc_procs,
     summarize_sandboxes,
 )
+from .lifecycle import ServerLogLifecycleTailer, classify_server_log_line
 from .sampler import SystemSampler
 from .trajectory import (
     aggregate_runs,
@@ -57,7 +58,9 @@ from .trajectory import (
 __all__ = [
     "AenvApi",
     "ResourceProbe",
+    "ServerLogLifecycleTailer",
     "SystemSampler",
+    "classify_server_log_line",
     "aggregate_runs",
     "build_comparison",
     "build_summary",
